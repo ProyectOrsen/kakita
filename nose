@@ -1,0 +1,575 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+local GLIDE_H           = 0.07
+local GLIDE_V           = 0.055
+local GLIDE_H2          = 0.04
+local GLIDE_V2          = 0.02
+local FLOOR_X           = 0.55
+local FLOOR_Y           = 0.18
+local FLOOR_X2          = 0.02
+local FLOOR_Y2          = 0.02
+local FCAST             = 0.28
+local BUBBLE_R          = 55
+local RANGE_CAP         = 2200
+local DRAW_DBG          = false
+
+local SNAP_MODE         = false
+local USE_RMB           = true
+local USE_LMB           = false
+
+local SCAN_NPC          = false
+local NPC_RANGE_CAP     = 600
+
+local SETTLE_WINDOW          = 0.18
+local RAMP_IN                = 2.2
+local RAMP_OUT               = 0.85
+local SETTLE_THRESH          = 12
+
+local SPIKE_CHANCE      = 0.28
+local SPIKE_MAG         = 0.13
+local NUDGE_AMP         = 0.38
+local INPUT_LAG         = 0.07
+local CREEP             = 0.008
+
+local WOBBLE_ON         = true
+local WOBBLE_STR        = 0.28
+local WOBBLE_SPD        = 5.4
+local WOBBLE_RNG        = 0.22
+local WOBBLE_BURST      = true
+local WOBBLE_BURST_CD   = 2.2
+local WOBBLE_BURST_MAG  = 1.2
+
+local SELF_COMP         = true
+local SELF_COMP_W       = 0.8
+
+local SKIP_FRIENDS      = true
+
+if _G.AA then
+	pcall(function() _G.AA.conn:Disconnect() end)
+	pcall(function() _G.AA.b:Disconnect() end)
+	pcall(function() _G.AA.e:Disconnect() end)
+	pcall(function() _G.AA.t:Disconnect() end)
+	_G.AA = nil
+end
+
+local holding = false
+local enabled = true
+local history = {}
+local currentTarget = nil
+local currentTargetVisible = false
+local lockOnTime = nil
+local reactionReady = false
+local reactionTimer = 0
+
+local overshootActive = false
+local overshootDirX = 0
+local overshootDirY = 0
+local overshootDecay = 0
+
+local jitterOffsetX = 0
+local jitterOffsetY = 0
+local jitterTimer = 0
+local jitterInterval = 0
+
+local driftX = 0
+local driftY = 0
+local driftChangeTimer = 0
+
+local trembleTimeX = math.random() * 100
+local trembleTimeY = math.random() * 100
+local trembleChaosX = 0
+local trembleChaosY = 0
+local trembleChaosTimer = 0
+local tremblePulseTimer = 0
+local tremblePulseActive = false
+local tremblePulseDecay = 0
+local tremblePulseX = 0
+local tremblePulseY = 0
+
+local camHistory = {}
+
+local friendCache = {}
+local friendCacheTime = {}
+local FRIEND_CACHE_TTL = 30
+
+local function isFriend(p)
+	if not SKIP_FRIENDS then return false end
+	local uid = p.UserId
+	local now = tick()
+	if friendCache[uid] ~= nil and (now - (friendCacheTime[uid] or 0)) < FRIEND_CACHE_TTL then
+		return friendCache[uid]
+	end
+	local ok, result = pcall(function()
+		return Players:GetFriendAsync(uid)
+	end)
+	if not ok then
+		local ok2, result2 = pcall(function()
+			return player:IsFriendsWith(uid)
+		end)
+		if ok2 then
+			friendCache[uid] = result2
+			friendCacheTime[uid] = now
+			return result2
+		end
+		friendCache[uid] = false
+		friendCacheTime[uid] = now
+		return false
+	end
+	friendCache[uid] = result
+	friendCacheTime[uid] = now
+	return result
+end
+
+local ring, debugDot
+if DRAW_DBG then
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "AAGUI"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 999
+	gui.Parent = player.PlayerGui
+
+	ring = Instance.new("Frame")
+	ring.Size = UDim2.fromOffset(BUBBLE_R * 2, BUBBLE_R * 2)
+	ring.AnchorPoint = Vector2.new(0.5, 0.5)
+	ring.BackgroundTransparency = 1
+	ring.BorderSizePixel = 0
+	ring.Parent = gui
+	Instance.new("UICorner", ring).CornerRadius = UDim.new(1, 0)
+	local stroke = Instance.new("UIStroke", ring)
+	stroke.Thickness = 1.5
+	stroke.Color = Color3.fromRGB(255, 255, 255)
+	stroke.Transparency = 0.3
+
+	debugDot = Instance.new("Frame")
+	debugDot.Size = UDim2.fromOffset(10, 10)
+	debugDot.AnchorPoint = Vector2.new(0.5, 0.5)
+	debugDot.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+	debugDot.BorderSizePixel = 0
+	debugDot.Visible = false
+	debugDot.ZIndex = 10
+	debugDot.Parent = gui
+	Instance.new("UICorner", debugDot).CornerRadius = UDim.new(1, 0)
+end
+
+local function randSign()
+	return math.random() > 0.5 and 1 or -1
+end
+
+local function randRange(a, b2)
+	return a + math.random() * (b2 - a)
+end
+
+local function updateTremble(dt)
+	if not WOBBLE_ON then
+		return 0, 0
+	end
+
+	trembleTimeX = trembleTimeX + dt * WOBBLE_SPD * (1 + trembleChaosX * 0.4)
+	trembleTimeY = trembleTimeY + dt * WOBBLE_SPD * 0.73 * (1 + trembleChaosY * 0.4)
+
+	local baseX = math.sin(trembleTimeX)
+	              + math.sin(trembleTimeX * 2.3 + 1.1) * 0.4
+	              + math.sin(trembleTimeX * 0.47 + 2.7) * 0.25
+	local baseY = math.sin(trembleTimeY + 0.9)
+	              + math.sin(trembleTimeY * 1.87 + 0.3) * 0.4
+	              + math.sin(trembleTimeY * 0.61 + 1.5) * 0.25
+
+	trembleChaosTimer = trembleChaosTimer - dt
+	if trembleChaosTimer <= 0 then
+		trembleChaosX = randSign() * randRange(0, WOBBLE_RNG)
+		trembleChaosY = randSign() * randRange(0, WOBBLE_RNG)
+		trembleChaosTimer = randRange(0.08, 0.22)
+	end
+
+	local tx = baseX * WOBBLE_STR * (1 + math.abs(trembleChaosX))
+	local ty = baseY * WOBBLE_STR * 0.65 * (1 + math.abs(trembleChaosY))
+
+	if WOBBLE_BURST then
+		tremblePulseTimer = tremblePulseTimer - dt
+		if tremblePulseTimer <= 0 then
+			tremblePulseTimer = randRange(WOBBLE_BURST_CD * 0.6, WOBBLE_BURST_CD * 1.4)
+			if math.random() < 0.55 then
+				tremblePulseActive = true
+				tremblePulseDecay  = randRange(0.07, 0.18)
+				tremblePulseX = randSign() * randRange(0.3, WOBBLE_BURST_MAG) * WOBBLE_STR
+				tremblePulseY = randSign() * randRange(0.2, WOBBLE_BURST_MAG * 0.7) * WOBBLE_STR
+			end
+		end
+		if tremblePulseActive then
+			tx = tx + tremblePulseX
+			ty = ty + tremblePulseY
+			tremblePulseX = tremblePulseX * (1 - tremblePulseDecay)
+			tremblePulseY = tremblePulseY * (1 - tremblePulseDecay)
+			if math.abs(tremblePulseX) < 0.005 and math.abs(tremblePulseY) < 0.005 then
+				tremblePulseActive = false
+			end
+		end
+	end
+
+	return tx, ty
+end
+
+local holdingM2 = false
+local holdingM1 = false
+
+local function startHold()
+	if not enabled then return end
+	if holding then return end
+	holding = true
+	currentTarget = nil
+	history = {}
+	lockOnTime = nil
+	reactionReady = false
+	reactionTimer = 0
+	overshootActive = false
+	jitterOffsetX = 0
+	jitterOffsetY = 0
+	jitterTimer = 0
+	jitterInterval = randRange(0.04, 0.09)
+	driftX = randSign() * randRange(0.001, CREEP)
+	driftY = randSign() * randRange(0.001, CREEP)
+	driftChangeTimer = randRange(0.12, 0.28)
+	trembleTimeX = math.random() * 100
+	trembleTimeY = math.random() * 100
+	tremblePulseTimer = randRange(0.1, WOBBLE_BURST_CD)
+end
+
+local function stopHold()
+	holding = false
+	history = {}
+	camHistory = {}
+	currentTarget = nil
+	lockOnTime = nil
+	reactionReady = false
+	overshootActive = false
+	if DRAW_DBG and debugDot then debugDot.Visible = false end
+end
+
+local b = UserInputService.InputBegan:Connect(function(i, gp)
+	if i.UserInputType == Enum.UserInputType.MouseButton2 and USE_RMB then
+		if gp then return end
+		holdingM2 = true
+		startHold()
+	end
+	if i.UserInputType == Enum.UserInputType.MouseButton1 and USE_LMB then
+		holdingM1 = true
+		startHold()
+	end
+end)
+
+local e = UserInputService.InputEnded:Connect(function(i, gp)
+	if i.UserInputType == Enum.UserInputType.MouseButton2 then
+		holdingM2 = false
+		if not SNAP_MODE and not holdingM1 then stopHold() end
+	end
+	if i.UserInputType == Enum.UserInputType.MouseButton1 then
+		holdingM1 = false
+		if not SNAP_MODE and not holdingM2 then stopHold() end
+	end
+end)
+
+local t = UserInputService.InputBegan:Connect(function(i, gp)
+	if gp then return end
+	if i.KeyCode == Enum.KeyCode.X then
+		enabled = not enabled
+		if not enabled then
+			holdingM1 = false
+			holdingM2 = false
+			stopHold()
+		end
+	end
+end)
+
+local function getMouse()
+	return UserInputService:GetMouseLocation()
+end
+
+local function isVisible(head, model)
+	local origin = camera.CFrame.Position
+	local direction = head.Position - origin
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	local exclude = {model}
+	if player.Character then table.insert(exclude, player.Character) end
+	rayParams.FilterDescendantsInstances = exclude
+	local result = workspace:Raycast(origin, direction, rayParams)
+	return result == nil
+end
+
+local function tryAddCandidate(char, myRoot, cursor, candidates, maxDist)
+	if not char then return end
+	local hum  = char:FindFirstChildOfClass("Humanoid")
+	local head = char:FindFirstChild("Head")
+	local root = char:FindFirstChild("HumanoidRootPart")
+	if not (hum and head and root) then return end
+	if hum.Health <= 0 then return end
+	local worldDist = (root.Position - myRoot.Position).Magnitude
+	if worldDist > maxDist then return end
+	local sp, vis = camera:WorldToViewportPoint(head.Position)
+	if not vis then return end
+	local screenPos  = Vector2.new(sp.X, sp.Y)
+	local screenDist = (screenPos - cursor).Magnitude
+	if screenDist > BUBBLE_R then return end
+	local visible = isVisible(head, char)
+	table.insert(candidates, {
+		head       = head,
+		screenPos  = screenPos,
+		screenDist = screenDist,
+		worldDist  = worldDist,
+		visible    = visible,
+	})
+end
+
+local function getCandidates(cursor)
+	local myChar = player.Character
+	local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+	if not myRoot then return {} end
+	local candidates = {}
+
+	for _, p in Players:GetPlayers() do
+		if p == player then continue end
+		if isFriend(p) then continue end
+		tryAddCandidate(p.Character, myRoot, cursor, candidates, RANGE_CAP)
+	end
+
+	if SCAN_NPC then
+		local playerChars = {}
+		for _, p in Players:GetPlayers() do
+			if p.Character then playerChars[p.Character] = true end
+		end
+		for _, obj in workspace:GetChildren() do
+			if playerChars[obj] then continue end
+			if obj == myChar then continue end
+			if not obj:IsA("Model") then continue end
+			tryAddCandidate(obj, myRoot, cursor, candidates, NPC_RANGE_CAP)
+		end
+	end
+
+	table.sort(candidates, function(a, b2)
+		if a.visible ~= b2.visible then return a.visible end
+		return a.worldDist < b2.worldDist
+	end)
+	return candidates
+end
+
+local function findTarget(cursor)
+	local candidates = getCandidates(cursor)
+	if #candidates == 0 then
+		currentTarget = nil
+		currentTargetVisible = false
+		lockOnTime = nil
+		reactionReady = false
+		return nil, nil
+	end
+	if currentTarget ~= candidates[1].head then
+		currentTarget = candidates[1].head
+		history = {}
+		lockOnTime = tick()
+		reactionReady = false
+		reactionTimer = 0
+		overshootActive = false
+		if math.random() < SPIKE_CHANCE then
+			overshootActive = true
+			overshootDirX = randSign() * randRange(0.4, SPIKE_MAG * 10)
+			overshootDirY = randSign() * randRange(0.2, SPIKE_MAG * 5)
+			overshootDecay = randRange(0.06, 0.13)
+		end
+	end
+	currentTargetVisible = candidates[1].visible
+	return currentTarget, candidates[1].screenPos
+end
+
+local function getVelocity()
+	if #history < 2 then return Vector3.new(0,0,0) end
+	local totalVel    = Vector3.new(0,0,0)
+	local totalWeight = 0
+	for i = 2, #history do
+		local a, b2 = history[i-1], history[i]
+		local dt2 = math.max(b2.t - a.t, 0.001)
+		local vel  = (b2.pos - a.pos) / dt2
+		local w    = i / #history
+		totalVel    = totalVel + vel * w
+		totalWeight = totalWeight + w
+	end
+	return totalVel / totalWeight
+end
+
+local function getSettleMultiplier(cursor, headScreenPos)
+	if not lockOnTime or not reactionReady then return 0 end
+	local elapsed = tick() - lockOnTime - INPUT_LAG
+	if elapsed < 0 then return 0 end
+	local screenDist = headScreenPos and (headScreenPos - cursor).Magnitude or math.huge
+	local timeRatio  = math.clamp(elapsed / SETTLE_WINDOW, 0, 1)
+	local distRatio  = math.clamp(1 - (screenDist / SETTLE_THRESH), 0, 1)
+	local progress   = math.max(timeRatio, distRatio)
+	local eased      = 1 - (1 - progress)^2
+	return RAMP_IN + (RAMP_OUT - RAMP_IN) * eased
+end
+
+local conn = RunService.RenderStepped:Connect(function(dt)
+	local cursor = getMouse()
+
+	if DRAW_DBG and ring then
+		ring.Position = UDim2.fromOffset(cursor.X, cursor.Y)
+	end
+
+	if not enabled then return end
+	if not player.Character then return end
+
+	if SNAP_MODE then
+		local candidates = getCandidates(cursor)
+		if #candidates > 0 then
+			startHold()
+		else
+			if not holdingM2 then
+				stopHold()
+			end
+		end
+	end
+
+	if not holding then history = {} return end
+
+	if lockOnTime and not reactionReady then
+		reactionTimer = reactionTimer + dt
+		if reactionTimer >= INPUT_LAG then
+			reactionReady = true
+		end
+	end
+
+	jitterTimer = jitterTimer + dt
+	if jitterTimer >= jitterInterval then
+		jitterTimer = 0
+		jitterInterval = randRange(0.04, 0.09)
+		jitterOffsetX = randSign() * randRange(0, NUDGE_AMP)
+		jitterOffsetY = randSign() * randRange(0, NUDGE_AMP * 0.6)
+	end
+
+	driftChangeTimer = driftChangeTimer - dt
+	if driftChangeTimer <= 0 then
+		driftX = randSign() * randRange(0.001, CREEP)
+		driftY = randSign() * randRange(0.001, CREEP)
+		driftChangeTimer = randRange(0.12, 0.28)
+	end
+
+	local tremX, tremY = updateTremble(dt)
+
+	local head, headScreenPos = findTarget(cursor)
+	if not head then
+		if DRAW_DBG and debugDot then debugDot.Visible = false end
+		history = {}
+		if WOBBLE_ON and math.abs(tremX) > 0.02 then
+			mousemoverel(tremX * 0.15, tremY * 0.15)
+		end
+		return
+	end
+
+	if DRAW_DBG and debugDot and headScreenPos then
+		debugDot.Visible = true
+		debugDot.Position = UDim2.fromOffset(headScreenPos.X, headScreenPos.Y)
+	end
+
+	if not reactionReady then return end
+
+	local t2 = tick()
+	table.insert(history, {pos = head.Position, t = t2})
+	if #history > 12 then table.remove(history, 1) end
+
+	local camPos = camera.CFrame.Position
+	table.insert(camHistory, {pos = camPos, t = t2})
+	if #camHistory > 8 then table.remove(camHistory, 1) end
+
+	local vel       = getVelocity()
+	local predicted = head.Position + vel * FCAST
+
+	local camVelOffset = Vector3.new(0, 0, 0)
+	if SELF_COMP and #camHistory >= 2 then
+		local ca = camHistory[1]
+		local cb = camHistory[#camHistory]
+		local camDt = math.max(cb.t - ca.t, 0.001)
+		local camVel = (cb.pos - ca.pos) / camDt
+		local camSpeed = camVel.Magnitude
+		if camSpeed > 0.05 then
+			camVelOffset = -camVel * (FCAST * SELF_COMP_W)
+		end
+	end
+	local finalPredicted = predicted + camVelOffset
+
+	local sp, vis = camera:WorldToViewportPoint(finalPredicted)
+	if not vis then return end
+
+	local diffX = sp.X - cursor.X
+	local diffY = sp.Y - cursor.Y
+
+	local smoothX, smoothY, minSpX, minSpY
+	if currentTargetVisible then
+		smoothX = GLIDE_H
+		smoothY = GLIDE_V
+		minSpX  = FLOOR_X
+		minSpY  = FLOOR_Y
+	else
+		smoothX = GLIDE_H2
+		smoothY = GLIDE_V2
+		minSpX  = FLOOR_X2
+		minSpY  = FLOOR_Y2
+	end
+
+	local settleMultiplier = getSettleMultiplier(cursor, headScreenPos)
+	local adjustedSmoothX  = smoothX * settleMultiplier
+	local adjustedSmoothY  = smoothY * settleMultiplier
+
+	local dx = diffX * adjustedSmoothX
+	local dy = diffY * adjustedSmoothY
+
+	if overshootActive then
+		dx = dx + overshootDirX
+		dy = dy + overshootDirY
+		overshootDirX = overshootDirX * (1 - overshootDecay)
+		overshootDirY = overshootDirY * (1 - overshootDecay)
+		if math.abs(overshootDirX) < 0.01 and math.abs(overshootDirY) < 0.01 then
+			overshootActive = false
+		end
+	end
+
+	local screenDist = headScreenPos and (headScreenPos - cursor).Magnitude or math.huge
+	local isSettled  = screenDist < SETTLE_THRESH * 1.5
+
+	if isSettled then
+		dx = dx + jitterOffsetX * 0.4
+		dy = dy + jitterOffsetY * 0.4
+		dx = dx + driftX
+		dy = dy + driftY
+	end
+
+	local trembleScale
+	if isSettled then
+		trembleScale = 0.55
+	else
+		local distNorm = math.clamp(screenDist / BUBBLE_R, 0, 1)
+		trembleScale = 0.3 + distNorm * 0.7
+	end
+	dx = dx + tremX * trembleScale
+	dy = dy + tremY * trembleScale
+
+	local speedScale = settleMultiplier / math.max(RAMP_IN, 0.001)
+	local adjMinSpX  = minSpX * (0.4 + speedScale * 0.6)
+	local adjMinSpY  = minSpY * (0.4 + speedScale * 0.6)
+
+	if math.abs(dx) < adjMinSpX and math.abs(diffX) > 0.5 then
+		dx = math.sign(diffX) * adjMinSpX
+	end
+	if math.abs(dy) < adjMinSpY and math.abs(diffY) > 0.5 then
+		dy = math.sign(diffY) * adjMinSpY
+	end
+
+	if math.abs(diffX) < 0.5 and math.abs(diffY) < 0.5 then return end
+
+	mousemoverel(dx, dy)
+end)
+
+_G.AA = { conn = conn, b = b, e = e, t = t }
