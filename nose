@@ -20,6 +20,7 @@ local CFG = {
 	BATCH_TIME = 0.4,
 	ZONE_RADIUS = 125, ZONE_MOVE = 80, ZONE_KEEP = 2.5,
 	MAX_NPCS = 40, NPC_RANGE = 600, AL_MAX_NPCS = 12, AL_NPC_RANGE = 250,
+	AL_MIN_SIZE = 2, AL_FAR_MIN_SIZE = 8, AL_MESH_BOX_SIZE = 20, -- ANTI LAG: partes mas chicas que esto se quitan / meshes chicos pasan a cajas
 	AL_HEAVY_FPS = 15, AL_NPC_FPS = 20, -- ANTI LAG: mapa/terreno/etc a 15 fps, NPCs a 20 fps (jugadores y camara siguen a pleno fps)
 	STREAM_INTERVAL = 2.5, STREAM_TIMEOUT = 5, STREAM_MIN_DIST = 120,
 	CAM_HEIGHT = 1.6, DEFAULT_PITCH = 0.12, SNAP_DIST = 350,
@@ -830,30 +831,51 @@ function M.quickZone(center)
 	loadTotal = loadTotal + #found
 end
 
+-- ANTI LAG = bajo detalle: se quitan las partes muy chicas (mas aun las lejanas), los meshes
+-- chicos pasan a ser cajas simples, se borran texturas/decals y todo pasa a SmoothPlastic.
 function M.clonePart(real, center)
 	if not M.wanted(real, center) then return end
+	local size = M.maxDim(real)
+	local al = T.antiLag
+	if al then
+		local far = (real.Position - center).Magnitude > CFG.ZONE_RADIUS * 0.5
+		if size < (far and CFG.AL_FAR_MIN_SIZE or CFG.AL_MIN_SIZE) then return end
+	end
+
 	local sig
 	if workspace.StreamingEnabled and real.Anchored then
 		sig = M.sig(real)
 		if sigSet[sig] then return end
 	end
-	local wasArch = real.Archivable
-	if not wasArch then real.Archivable = true end
-	local ok, c = pcall(real.Clone, real)
-	if not wasArch then real.Archivable = false end
-	if not ok or not c then return end
-	for _, ch in ipairs(c:GetChildren()) do
-		if not (ch:IsA("DataModelMesh") or ch:IsA("Decal") or ch:IsA("SurfaceAppearance")) then
-			ch:Destroy()
+
+	local c
+	if al and real:IsA("MeshPart") and size < CFG.AL_MESH_BOX_SIZE then
+		-- mesh chico -> caja con el mismo tamano, posicion y color (mucho mas barato de dibujar)
+		c = Instance.new("Part")
+		c.Size = real.Size
+		c.CFrame = real.CFrame
+		c.Color = real.Color
+		c.Transparency = real.Transparency
+	else
+		local wasArch = real.Archivable
+		if not wasArch then real.Archivable = true end
+		local ok, cl = pcall(real.Clone, real)
+		if not wasArch then real.Archivable = false end
+		if not ok or not cl then return end
+		c = cl
+		for _, ch in ipairs(c:GetChildren()) do
+			local keep = ch:IsA("DataModelMesh") or ch:IsA("Decal") or ch:IsA("SurfaceAppearance")
+			if al then keep = ch:IsA("DataModelMesh") and size >= CFG.AL_MESH_BOX_SIZE end
+			if not keep then ch:Destroy() end
 		end
 	end
+	if al and c.Material ~= Enum.Material.Neon then c.Material = Enum.Material.SmoothPlastic end
 	c.Anchored = true
 	c.CanCollide = false
 	c.CanTouch = false
 	c.CanQuery = false
 	c.CastShadow = false
 
-	local size = M.maxDim(real)
 	local folder
 	if size >= CFG.HUGE_SIZE then
 		folder = U.mapFolder
@@ -936,7 +958,7 @@ function M.processMap(dt, center)
 				if real.Anchored and c.CFrame ~= real.CFrame then c.CFrame = real.CFrame end
 				if c.Transparency ~= real.Transparency then c.Transparency = real.Transparency end
 				if c.Color ~= real.Color then c.Color = real.Color end
-				if c.Material ~= real.Material then c.Material = real.Material end
+				if not T.antiLag and c.Material ~= real.Material then c.Material = real.Material end
 			end
 		end
 	end
@@ -1034,6 +1056,7 @@ end
 
 function M.updateTerrain(center)
 	local radius = T.zoneMode and CFG.ZONE_RADIUS + 32 or (T.antiLag and 256 or 512)
+	if T.antiLag then radius = math.min(radius, 160) end
 	local yBase = math.floor(center.Y / 32) * 32
 	if os.clock() - terrainT > 0.3 then
 		terrainT = os.clock()
@@ -1283,7 +1306,7 @@ end
 -- de golpe cada segundo: antes eso daba un tiron de lag cuando el mapa tenia muchas luces.
 local lightArr, lightIdx, lightAcc, lightTint = {}, 1, Vector3.zero, Vector3.zero
 function M.stepLights(center)
-	if not T.lights or not center then
+	if not T.lights or T.antiLag or not center then
 		lightTint = Vector3.zero
 		return
 	end
@@ -1706,7 +1729,11 @@ function M.onToggle(key)
 		if not T.npcs and sel and sel.kind == "npc" then M.autoSelect() end
 		M.updateLabels(M.resolve())
 	end
-	if key == "antiLag" then M.applyProfile(); tChars, tCells = 10, 10 end
+	if key == "antiLag" then
+		M.applyProfile()
+		tChars, tCells = 10, 10
+		M.clearWorld(false) -- recarga el mapa con (o sin) el bajo detalle
+	end
 	if key == "noMap" or key == "terrain" then
 		U.terrainFolder.Parent = nil
 		if T.terrain and not T.noMap then U.terrainFolder.Parent = U.viewport end
