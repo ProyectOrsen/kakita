@@ -1,575 +1,1792 @@
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
+local UIS = game:GetService("UserInputService")
+local Lighting = game:GetService("Lighting")
+local TweenService = game:GetService("TweenService")
+local SoundService = game:GetService("SoundService")
 
 local player = Players.LocalPlayer
-local camera = workspace.CurrentCamera
 
-local GLIDE_H           = 0.07
-local GLIDE_V           = 0.055
-local GLIDE_H2          = 0.04
-local GLIDE_V2          = 0.02
-local FLOOR_X           = 0.55
-local FLOOR_Y           = 0.18
-local FLOOR_X2          = 0.02
-local FLOOR_Y2          = 0.02
-local FCAST             = 0.28
-local BUBBLE_R          = 55
-local RANGE_CAP         = 2200
-local DRAW_DBG          = false
+local CFG = {
+	TOGGLE_KEY = Enum.KeyCode.M,
+	STATIC_IMAGE_ID = "rbxassetid://8954366519",
+	SWITCH_SOUND_ID = "rbxassetid://7811669782",
+	SCAN_RANGE = 600, 
+	CELL = 128, BIG_SIZE = 20, HUGE_SIZE = 300,
+	DETAIL_DIST = math.huge, VIEW_DIST = math.huge,
+	AL_DETAIL_DIST = 300, AL_VIEW_DIST = 2000,
+	MAX_PARTS = 400000,
+	LOAD_BUDGET = 0.03, IDLE_BUDGET = 0.004, ZONE_BUDGET = 0.01, ZONE_FIRST_BUDGET = 0.018, ZONE_QUICK_MOVE = 25, ZONE_MARGIN = 100, SCAN_BUDGET = 0.006,
+	BATCH_TIME = 0.4,
+	ZONE_RADIUS = 120, ZONE_MOVE = 80, ZONE_KEEP = 2.5,
+	MAX_NPCS = 40, NPC_RANGE = 600, AL_MAX_NPCS = 12, AL_NPC_RANGE = 250, 
+	STREAM_INTERVAL = 2.5, STREAM_TIMEOUT = 5, STREAM_MIN_DIST = 120,
+	CAM_HEIGHT = 1.6, DEFAULT_PITCH = 0.12, SNAP_DIST = 350,
+	DEFAULT_DIST = 11, MIN_DIST = 4, MAX_DIST = 45, FOV = 62,
+	WINDOW_W = 420,
+}
 
-local SNAP_MODE         = false
-local USE_RMB           = true
-local USE_LMB           = false
+local function make(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do o[k] = v end
+	o.Parent = parent
+	return o
+end
+local function corner(parent, r) return make("UICorner", {CornerRadius = UDim.new(0, r)}, parent) end
+local function stroke(parent, color, thick, transp)
+	return make("UIStroke", {Color = color, Thickness = thick, Transparency = transp or 0,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, parent)
+end
+local function damp(rate, dt) return 1 - math.exp(-rate * dt) end
 
-local SCAN_NPC          = false
-local NPC_RANGE_CAP     = 600
+local M, U = {}, {}
 
-local SETTLE_WINDOW          = 0.18
-local RAMP_IN                = 2.2
-local RAMP_OUT               = 0.85
-local SETTLE_THRESH          = 12
+local BG = Color3.fromRGB(14, 16, 20)
+local PANEL = Color3.fromRGB(26, 29, 36)
+local LINE = Color3.fromRGB(58, 65, 78)
+local TEXT = Color3.fromRGB(232, 236, 240)
+local DIM = Color3.fromRGB(140, 150, 162)
+local RED = Color3.fromRGB(235, 55, 55)
+local GREEN = Color3.fromRGB(70, 215, 120)
+local BLUE = Color3.fromRGB(60, 140, 255)
+local PALETTE = {
+	Color3.fromRGB(255, 70, 70), Color3.fromRGB(255, 195, 70), Color3.fromRGB(90, 255, 140),
+	Color3.fromRGB(195, 110, 255), Color3.fromRGB(70, 230, 255),
+}
+local accentIdx = 1
+function M.accent() return PALETTE[accentIdx] end
 
-local SPIKE_CHANCE      = 0.28
-local SPIKE_MAG         = 0.13
-local NUDGE_AMP         = 0.38
-local INPUT_LAG         = 0.07
-local CREEP             = 0.008
+local T = {
+	laserWin = false, laserWorld = false, boxWin = true, boxWorld = false, top = false, orbit = false,
+	crt = true, autoSkip = false, selfView = false, names = true, npcs = false, boxNpc = false,
+	farMap = true, streamFar = true, fullBright = false, switchFx = true, antiLag = false,
+	zoneMode = true, lights = true, listen = false, noMap = false, terrain = true,
+}
 
-local WOBBLE_ON         = true
-local WOBBLE_STR        = 0.28
-local WOBBLE_SPD        = 5.4
-local WOBBLE_RNG        = 0.22
-local WOBBLE_BURST      = true
-local WOBBLE_BURST_CD   = 2.2
-local WOBBLE_BURST_MAG  = 1.2
+-- rendimiento adaptativo: 1 = fluido, baja si el juego empieza a lagear
+local perf, avgDt = 1, 1 / 60
+local poseFrame = 0
 
-local SELF_COMP         = true
-local SELF_COMP_W       = 0.8
+local P = {}
+function M.applyProfile()
+	local al = T.antiLag
+	P.detail = al and CFG.AL_DETAIL_DIST or CFG.DETAIL_DIST
+	P.view = al and CFG.AL_VIEW_DIST or CFG.VIEW_DIST
+	P.maxNpcs = al and CFG.AL_MAX_NPCS or CFG.MAX_NPCS
+	P.npcRange = al and CFG.AL_NPC_RANGE or CFG.NPC_RANGE
+	P.slice = al and 120 or 300
+end
+M.applyProfile()
 
-local SKIP_FRIENDS      = true
+U.gui = make("ScreenGui", {Name = "FNAFCameraWindowV15", ResetOnSpawn = false, IgnoreGuiInset = true,
+	DisplayOrder = 40, ZIndexBehavior = Enum.ZIndexBehavior.Sibling}, player:WaitForChild("PlayerGui"))
+U.switchSound = make("Sound", {SoundId = CFG.SWITCH_SOUND_ID, Volume = 0.6}, U.gui)
 
-if _G.AA then
-	pcall(function() _G.AA.conn:Disconnect() end)
-	pcall(function() _G.AA.b:Disconnect() end)
-	pcall(function() _G.AA.e:Disconnect() end)
-	pcall(function() _G.AA.t:Disconnect() end)
-	_G.AA = nil
+local W = CFG.WINDOW_W
+local SCREEN_H = 246
+local H_CLOSED = 40 + SCREEN_H + 8 + 38 + 8
+local PANEL_H = 258
+local H_OPEN = H_CLOSED + PANEL_H + 8
+
+U.win = make("Frame", {Size = UDim2.fromOffset(W, H_CLOSED), Position = UDim2.new(1, -W - 20, 0, 60),
+	BackgroundColor3 = BG, BorderSizePixel = 0, ClipsDescendants = true}, U.gui)
+corner(U.win, 12)
+stroke(U.win, LINE, 1.5, 0.1)
+
+U.header = make("Frame", {Size = UDim2.new(1, 0, 0, 40), BackgroundTransparency = 1, Active = true}, U.win)
+U.recDot = make("Frame", {Size = UDim2.fromOffset(10, 10), Position = UDim2.fromOffset(14, 15),
+	BackgroundColor3 = RED, BorderSizePixel = 0}, U.header)
+corner(U.recDot, 5)
+U.title = make("TextLabel", {Size = UDim2.new(1, -150, 1, 0), Position = UDim2.fromOffset(32, 0),
+	BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = TEXT,
+	TextXAlignment = Enum.TextXAlignment.Left, Text = "CAM --", TextTruncate = Enum.TextTruncate.AtEnd}, U.header)
+
+function M.button(text, parent, props)
+	props.BackgroundColor3 = PANEL
+	props.BorderSizePixel = 0
+	props.Font = Enum.Font.GothamBold
+	props.TextSize = props.TextSize or 15
+	props.TextColor3 = TEXT
+	props.Text = text
+	props.AutoButtonColor = false
+	local b = make("TextButton", props, parent)
+	corner(b, 8)
+	b.MouseEnter:Connect(function() b.BackgroundColor3 = LINE end)
+	b.MouseLeave:Connect(function() b.BackgroundColor3 = PANEL end)
+	return b
+end
+U.closeBtn = M.button("\u{00D7}", U.header, {Size = UDim2.fromOffset(28, 26), Position = UDim2.new(1, -38, 0, 7)})
+U.minBtn = M.button("\u{2013}", U.header, {Size = UDim2.fromOffset(28, 26), Position = UDim2.new(1, -70, 0, 7)})
+
+U.body = make("Frame", {Size = UDim2.new(1, 0, 1, -40), Position = UDim2.fromOffset(0, 40),
+	BackgroundTransparency = 1}, U.win)
+U.screen = make("Frame", {Size = UDim2.new(1, -16, 0, SCREEN_H), Position = UDim2.fromOffset(8, 0),
+	BackgroundColor3 = Color3.new(0, 0, 0), BorderSizePixel = 0, ClipsDescendants = true}, U.body)
+corner(U.screen, 8)
+
+U.viewport = make("ViewportFrame", {Size = UDim2.fromScale(1, 1), BorderSizePixel = 0,
+	BackgroundColor3 = Color3.fromRGB(10, 14, 24), ZIndex = 1}, U.screen)
+U.vpCamera = make("Camera", {FieldOfView = CFG.FOV}, U.viewport)
+U.viewport.CurrentCamera = U.vpCamera
+U.mapFolder = make("Folder", {Name = "Map"}, U.viewport)
+U.charFolder = make("Folder", {Name = "Chars"}, U.viewport)
+U.fxFolder = make("Folder", {Name = "FX"}, U.viewport)
+U.skinFolder = make("WorldModel", {Name = "Skinned"}, U.viewport)
+U.terrainFolder = make("Folder", {Name = "Terrain"}, U.viewport)
+
+local crtObjects = {}
+local function crt(o) crtObjects[#crtObjects + 1] = o return o end
+
+crt(make("Frame", {Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.fromRGB(30, 70, 45),
+	BackgroundTransparency = 0.97, BorderSizePixel = 0, ZIndex = 2}, U.screen))
+U.staticImg = crt(make("ImageLabel", {Size = UDim2.fromScale(1.3, 1.3), Position = UDim2.fromScale(-0.15, -0.15),
+	BackgroundTransparency = 1, Image = CFG.STATIC_IMAGE_ID, ImageTransparency = 0.975,
+	ScaleType = Enum.ScaleType.Tile, TileSize = UDim2.fromOffset(256, 256), ZIndex = 3}, U.screen))
+U.scan = crt(make("Frame", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 4}, U.screen))
+for i = 0, 59 do
+	make("Frame", {Size = UDim2.new(1, 0, 0, 1), Position = UDim2.fromScale(0, i / 60),
+		BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.96, BorderSizePixel = 0, ZIndex = 4}, U.scan)
+end
+U.rollBar = crt(make("Frame", {Size = UDim2.new(1, 0, 0.14, 0), Position = UDim2.fromScale(0, -0.2),
+	BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.985, BorderSizePixel = 0, ZIndex = 4}, U.screen))
+
+local function edge(pos, size, rot)
+	local f = crt(make("Frame", {Position = pos, Size = size, BackgroundColor3 = Color3.new(0, 0, 0),
+		BorderSizePixel = 0, ZIndex = 5}, U.screen))
+	make("UIGradient", {Rotation = rot, Transparency = NumberSequence.new(0.75, 1)}, f)
+end
+edge(UDim2.fromScale(0, 0), UDim2.fromScale(1, 0.18), 90)
+edge(UDim2.fromScale(0, 0.82), UDim2.fromScale(1, 0.18), 270)
+edge(UDim2.fromScale(0, 0), UDim2.fromScale(0.12, 1), 0)
+edge(UDim2.fromScale(0.88, 0), UDim2.fromScale(0.12, 1), 180)
+
+local boxPool = {}
+function M.newWinBox()
+	local frame = make("Frame", {BackgroundTransparency = 0.96, BorderSizePixel = 0, Visible = false, ZIndex = 6}, U.screen)
+	local st = stroke(frame, M.accent(), 1, 0.4)
+	local tag = make("TextLabel", {Size = UDim2.new(1, 100, 0, 12), Position = UDim2.new(0, -50, 0, -14),
+		BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 9, TextStrokeTransparency = 0.5,
+		Text = "", ZIndex = 6}, frame)
+	local b = {frame = frame, stroke = st, tag = tag}
+	boxPool[#boxPool + 1] = b
+	return b
 end
 
-local holding = false
-local enabled = true
-local history = {}
-local currentTarget = nil
-local currentTargetVisible = false
-local lockOnTime = nil
-local reactionReady = false
-local reactionTimer = 0
+U.arrow = make("TextLabel", {Size = UDim2.fromOffset(20, 20), AnchorPoint = Vector2.new(0.5, 0.5),
+	BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 18, TextColor3 = BLUE, Text = "\u{25B2}",
+	TextStrokeTransparency = 0.4, Visible = false, ZIndex = 7}, U.screen)
+U.youDist = make("TextLabel", {Size = UDim2.fromOffset(90, 14), AnchorPoint = Vector2.new(0.5, 0.5),
+	BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = BLUE,
+	TextStrokeTransparency = 0.4, Visible = false, ZIndex = 7}, U.screen)
+U.flash = make("Frame", {Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(0, 0, 0),
+	BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 8}, U.screen)
+U.noSignal = make("TextLabel", {Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.fromRGB(8, 8, 10),
+	BackgroundTransparency = 0.12, BorderSizePixel = 0, Font = Enum.Font.GothamBold, TextSize = 16,
+	TextColor3 = DIM, Text = "NO SIGNAL", TextWrapped = true, Visible = false, ZIndex = 9}, U.screen)
 
-local overshootActive = false
-local overshootDirX = 0
-local overshootDirY = 0
-local overshootDecay = 0
+local function hud(size, pos, align, text, color)
+	return make("TextLabel", {Size = size, Position = pos, BackgroundTransparency = 1, Font = Enum.Font.GothamBold,
+		TextSize = 12, TextXAlignment = align, Text = text, TextColor3 = color, TextStrokeTransparency = 0.55,
+		ZIndex = 10}, U.screen)
+end
+local XL, XR, XC = Enum.TextXAlignment.Left, Enum.TextXAlignment.Right, Enum.TextXAlignment.Center
+U.hudRec = hud(UDim2.fromOffset(70, 20), UDim2.fromOffset(12, 8), XL, "\u{25CF} REC", RED)
+U.hudCam = hud(UDim2.fromOffset(120, 20), UDim2.new(1, -132, 0, 8), XR, "CAM --", TEXT)
+U.hudTime = hud(UDim2.fromOffset(160, 20), UDim2.new(0, 12, 1, -26), XL, "00:00:00", TEXT)
+U.hudDist = hud(UDim2.fromOffset(140, 20), UDim2.new(1, -152, 1, -26), XR, "", DIM)
+U.hudLoad = hud(UDim2.fromOffset(180, 20), UDim2.new(0.5, -90, 0, 8), XC, "", DIM)
 
-local jitterOffsetX = 0
-local jitterOffsetY = 0
-local jitterTimer = 0
-local jitterInterval = 0
+U.loadBar = make("Frame", {Size = UDim2.new(1, 0, 0, 3), Position = UDim2.new(0, 0, 1, -3),
+	BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.4, BorderSizePixel = 0, ZIndex = 10,
+	Visible = false}, U.screen)
+U.loadFill = make("Frame", {Size = UDim2.fromScale(0, 1), BackgroundColor3 = M.accent(), BorderSizePixel = 0,
+	ZIndex = 10}, U.loadBar)
 
-local driftX = 0
-local driftY = 0
-local driftChangeTimer = 0
+U.catcher = make("TextButton", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "",
+	ZIndex = 20, AutoButtonColor = false}, U.screen)
 
-local trembleTimeX = math.random() * 100
-local trembleTimeY = math.random() * 100
-local trembleChaosX = 0
-local trembleChaosY = 0
-local trembleChaosTimer = 0
-local tremblePulseTimer = 0
-local tremblePulseActive = false
-local tremblePulseDecay = 0
-local tremblePulseX = 0
-local tremblePulseY = 0
+U.footer = make("Frame", {Size = UDim2.new(1, -16, 0, 38), Position = UDim2.fromOffset(8, SCREEN_H + 8),
+	BackgroundTransparency = 1}, U.body)
+U.prevBtn = M.button("<", U.footer, {Size = UDim2.fromOffset(34, 38)})
+U.nextBtn = M.button(">", U.footer, {Size = UDim2.fromOffset(34, 38), Position = UDim2.fromOffset(38, 0)})
+U.drawerBtn = M.button("SETTINGS +", U.footer, {Size = UDim2.fromOffset(98, 38), Position = UDim2.new(1, -98, 0, 0), TextSize = 12})
+U.nameBox = make("TextBox", {Size = UDim2.new(1, -186, 0, 22), Position = UDim2.fromOffset(80, 0),
+	BackgroundColor3 = PANEL, BorderSizePixel = 0, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = TEXT,
+	PlaceholderText = "Type a name...", PlaceholderColor3 = DIM, Text = "", ClearTextOnFocus = true,
+	TextXAlignment = XL, TextTruncate = Enum.TextTruncate.AtEnd}, U.footer)
+corner(U.nameBox, 6)
+make("UIPadding", {PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8)}, U.nameBox)
+U.nameStroke = stroke(U.nameBox, LINE, 1, 0.2)
+U.subLabel = make("TextLabel", {Size = UDim2.new(1, -186, 0, 14), Position = UDim2.fromOffset(82, 24),
+	BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = DIM,
+	TextXAlignment = XL, Text = ""}, U.footer)
 
-local camHistory = {}
+U.panel = make("ScrollingFrame", {Size = UDim2.new(1, -16, 0, PANEL_H), Position = UDim2.fromOffset(8, SCREEN_H + 54),
+	BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4, Visible = false,
+	CanvasSize = UDim2.fromOffset(0, 11 * 36 + 36)}, U.body)
 
-local friendCache = {}
-local friendCacheTime = {}
-local FRIEND_CACHE_TTL = 30
-
-local function isFriend(p)
-	if not SKIP_FRIENDS then return false end
-	local uid = p.UserId
-	local now = tick()
-	if friendCache[uid] ~= nil and (now - (friendCacheTime[uid] or 0)) < FRIEND_CACHE_TTL then
-		return friendCache[uid]
+local COL_W = (W - 16 - 6 - 8) / 2
+local toggleCount = 0
+function M.makeToggle(label, key)
+	local col, row = toggleCount % 2, math.floor(toggleCount / 2)
+	toggleCount = toggleCount + 1
+	local btn = M.button("", U.panel, {Size = UDim2.fromOffset(COL_W, 30), Position = UDim2.fromOffset(col * (COL_W + 6), row * 36)})
+	make("TextLabel", {Size = UDim2.new(1, -54, 1, 0), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1,
+		Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = TEXT, TextXAlignment = XL, Text = label}, btn)
+	local track = make("Frame", {Size = UDim2.fromOffset(34, 18), Position = UDim2.new(1, -42, 0.5, -9),
+		BackgroundColor3 = LINE, BorderSizePixel = 0}, btn)
+	corner(track, 9)
+	local knob = make("Frame", {Size = UDim2.fromOffset(14, 14), BackgroundColor3 = TEXT, BorderSizePixel = 0}, track)
+	corner(knob, 7)
+	local function render()
+		local info = TweenInfo.new(0.15, Enum.EasingStyle.Quad)
+		TweenService:Create(knob, info, {Position = T[key] and UDim2.fromOffset(18, 2) or UDim2.fromOffset(2, 2)}):Play()
+		TweenService:Create(track, info, {BackgroundColor3 = T[key] and GREEN or LINE}):Play()
 	end
-	local ok, result = pcall(function()
-		return Players:GetFriendAsync(uid)
+	btn.MouseButton1Click:Connect(function()
+		T[key] = not T[key]
+		render()
+		M.onToggle(key)
 	end)
-	if not ok then
-		local ok2, result2 = pcall(function()
-			return player:IsFriendsWith(uid)
-		end)
-		if ok2 then
-			friendCache[uid] = result2
-			friendCacheTime[uid] = now
-			return result2
+	render()
+end
+
+for _, t in ipairs({
+	{"LASER \u{00B7} WINDOW", "laserWin"}, {"LASER \u{00B7} WORLD", "laserWorld"},
+	{"BOX \u{00B7} WINDOW", "boxWin"}, {"BOX \u{00B7} WORLD", "boxWorld"},
+	{"TOP VIEW", "top"}, {"AUTO ORBIT", "orbit"},
+	{"CRT EFFECTS", "crt"}, {"SKIP ON DEATH", "autoSkip"},
+	{"LOOK AT ME", "selfView"}, {"NAME TAGS", "names"},
+	{"VIEW NPCS", "npcs"}, {"BOX NPC", "boxNpc"},
+	{"FAR MAP", "farMap"}, {"STREAM FAR", "streamFar"},
+	{"FULL BRIGHT", "fullBright"}, {"SWITCH FLASH", "switchFx"},
+	{"ANTI LAG", "antiLag"}, {"ZONE ONLY \u{00B7} " .. CFG.ZONE_RADIUS, "zoneMode"},
+	{"GAME LIGHTS", "lights"}, {"AUDIO", "listen"},
+	{"NO MAP", "noMap"}, {"TERRAIN", "terrain"},
+}) do
+	M.makeToggle(t[1], t[2])
+end
+
+local PB_W = math.floor((W - 16 - 8 - 5 * 6) / 6)
+function M.panelButton(text, idx)
+	return M.button(text, U.panel, {Size = UDim2.fromOffset(PB_W, 32),
+		Position = UDim2.fromOffset((idx - 1) * (PB_W + 6), 11 * 36 + 2), TextSize = 10})
+end
+U.rotLBtn = M.panelButton("< ROT", 1)
+U.rotRBtn = M.panelButton("ROT >", 2)
+U.resetBtn = M.panelButton("RESET", 3)
+U.colorBtn = M.panelButton("COLOR", 4)
+U.regenBtn = M.panelButton("REGEN", 5)
+U.zoneBtn = M.panelButton("ZONE " .. CFG.ZONE_RADIUS, 6)
+
+U.colorBtn.TextColor3 = M.accent()
+U.zoneBtn.TextColor3 = GREEN
+
+local visible, minimized, drawerOpen = true, false, false
+local sel, selAuto, lostTimer, flashT = nil, true, 0, 0
+local focus, lastGoal, baseYaw = nil, nil, nil
+local targetYaw, targetPitch, yaw, pitch = 0.6, CFG.DEFAULT_PITCH, 0.6, CFG.DEFAULT_PITCH
+local userDist, distSmooth = CFG.DEFAULT_DIST, CFG.DEFAULT_DIST
+local dragging, rotL, rotR, typing = false, false, false, false
+local localFolder = nil
+local renderCenter = nil
+
+local worldParts, dynamicParts, pendingSet, queue = {}, {}, {}, {}
+local sigSet, sigOf = {}, {}
+local cells, batch, addedBuf = {}, {}, {}
+local worldCount, loadTotal, worldGen, batchT = 0, 0, 0, 0
+local loadedCenter, scanning, firstLoad = nil, false, true
+local quickCenter = nil
+local terrainTiles, terrainQueue, terrainT = {}, {}, 0
+local scanIdx = 1
+local partList, partIdx = {}, {}
+local lightSet = {}
+local humModels, humConns = {}, {}
+local charClones, charDirty, charFailed = {}, {}, {}
+local charCache = setmetatable({}, {__mode = "k"})
+local bboxCache = setmetatable({}, {__mode = "k"})
+local listening = false
+
+local tSel, tChars, tDyn, tLight, tStream, tCells = 10, 10, 10, 10, 10, 10
+local tClock, tNoise, tRec = 0, 0, 0
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+function M.maxDim(p)
+	local s = p.Size
+	return math.max(s.X, s.Y, s.Z)
+end
+
+function M.regAdd(p)
+	if partIdx[p] then return end
+	partList[#partList + 1] = p
+	partIdx[p] = #partList
+end
+
+function M.regRemove(p)
+	local i = partIdx[p]
+	if not i then return end
+	local last = partList[#partList]
+	partList[i] = last
+	partIdx[last] = i
+	partList[#partList] = nil
+	partIdx[p] = nil
+end
+
+function M.isCharPart(p)
+	local v = charCache[p]
+	if v ~= nil then return v end
+	v = false
+	local a = p.Parent
+	while a and a ~= workspace do
+		if humModels[a] then v = true break end
+		a = a.Parent
+	end
+	charCache[p] = v
+	return v
+end
+
+function M.removeWorldPart(real)
+	local c = worldParts[real]
+	if not c then return end
+	c:Destroy()
+	worldParts[real] = nil
+	dynamicParts[real] = nil
+	worldCount = worldCount - 1
+	if sigOf[real] then
+		sigSet[sigOf[real]] = nil
+		sigOf[real] = nil
+	end
+end
+
+function M.untrack(model)
+	humModels[model] = nil
+	for _, c in ipairs(humConns[model] or {}) do c:Disconnect() end
+	humConns[model] = nil
+end
+
+function M.trackHumanoid(h)
+	local model = h.Parent
+	if not (model and model:IsA("Model")) or humModels[model] then return end
+	humModels[model] = true
+	charDirty[model] = os.clock()
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("BasePart") then
+			charCache[d] = true
+			M.removeWorldPart(d)
 		end
-		friendCache[uid] = false
-		friendCacheTime[uid] = now
-		return false
 	end
-	friendCache[uid] = result
-	friendCacheTime[uid] = now
-	return result
+	humConns[model] = {
+		model.DescendantAdded:Connect(function(d)
+			if d:IsA("BasePart") then
+				charCache[d] = true
+				charDirty[model] = os.clock()
+			end
+		end),
+		model.DescendantRemoving:Connect(function(d)
+			if d:IsA("BasePart") then charDirty[model] = os.clock() end
+		end),
+	}
+	tChars = 10
 end
 
-local ring, debugDot
-if DRAW_DBG then
-	local gui = Instance.new("ScreenGui")
-	gui.Name = "AAGUI"
-	gui.ResetOnSpawn = false
-	gui.IgnoreGuiInset = true
-	gui.DisplayOrder = 999
-	gui.Parent = player.PlayerGui
-
-	ring = Instance.new("Frame")
-	ring.Size = UDim2.fromOffset(BUBBLE_R * 2, BUBBLE_R * 2)
-	ring.AnchorPoint = Vector2.new(0.5, 0.5)
-	ring.BackgroundTransparency = 1
-	ring.BorderSizePixel = 0
-	ring.Parent = gui
-	Instance.new("UICorner", ring).CornerRadius = UDim.new(1, 0)
-	local stroke = Instance.new("UIStroke", ring)
-	stroke.Thickness = 1.5
-	stroke.Color = Color3.fromRGB(255, 255, 255)
-	stroke.Transparency = 0.3
-
-	debugDot = Instance.new("Frame")
-	debugDot.Size = UDim2.fromOffset(10, 10)
-	debugDot.AnchorPoint = Vector2.new(0.5, 0.5)
-	debugDot.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
-	debugDot.BorderSizePixel = 0
-	debugDot.Visible = false
-	debugDot.ZIndex = 10
-	debugDot.Parent = gui
-	Instance.new("UICorner", debugDot).CornerRadius = UDim.new(1, 0)
-end
-
-local function randSign()
-	return math.random() > 0.5 and 1 or -1
-end
-
-local function randRange(a, b2)
-	return a + math.random() * (b2 - a)
-end
-
-local function updateTremble(dt)
-	if not WOBBLE_ON then
-		return 0, 0
+function M.track(i)
+	if i:IsA("BasePart") then
+		if not i:IsA("Terrain") then
+			M.regAdd(i)
+			return true
+		end
+	elseif i:IsA("Humanoid") or i:IsA("AnimationController") then
+		M.trackHumanoid(i)
+	elseif i:IsA("Light") then
+		lightSet[i] = true
 	end
+	return false
+end
 
-	trembleTimeX = trembleTimeX + dt * WOBBLE_SPD * (1 + trembleChaosX * 0.4)
-	trembleTimeY = trembleTimeY + dt * WOBBLE_SPD * 0.73 * (1 + trembleChaosY * 0.4)
+for _, d in ipairs(workspace:GetDescendants()) do M.track(d) end
 
-	local baseX = math.sin(trembleTimeX)
-	              + math.sin(trembleTimeX * 2.3 + 1.1) * 0.4
-	              + math.sin(trembleTimeX * 0.47 + 2.7) * 0.25
-	local baseY = math.sin(trembleTimeY + 0.9)
-	              + math.sin(trembleTimeY * 1.87 + 0.3) * 0.4
-	              + math.sin(trembleTimeY * 0.61 + 1.5) * 0.25
-
-	trembleChaosTimer = trembleChaosTimer - dt
-	if trembleChaosTimer <= 0 then
-		trembleChaosX = randSign() * randRange(0, WOBBLE_RNG)
-		trembleChaosY = randSign() * randRange(0, WOBBLE_RNG)
-		trembleChaosTimer = randRange(0.08, 0.22)
+workspace.DescendantAdded:Connect(function(i)
+	if M.track(i) then addedBuf[#addedBuf + 1] = i end
+end)
+workspace.DescendantRemoving:Connect(function(i)
+	if i:IsA("BasePart") then
+		M.regRemove(i)
+		if not workspace.StreamingEnabled then
+			task.defer(function()
+				if not i:IsDescendantOf(workspace) then M.removeWorldPart(i) end
+			end)
+		end
+	elseif i:IsA("Humanoid") or i:IsA("AnimationController") then
+		if i.Parent and humModels[i.Parent] then M.untrack(i.Parent) end
+	elseif i:IsA("Light") then
+		lightSet[i] = nil
+	elseif humModels[i] then
+		M.untrack(i)
 	end
+end)
 
-	local tx = baseX * WOBBLE_STR * (1 + math.abs(trembleChaosX))
-	local ty = baseY * WOBBLE_STR * 0.65 * (1 + math.abs(trembleChaosY))
+function M.playerName(p)
+	return (p.DisplayName ~= "" and p.DisplayName) or p.Name
+end
 
-	if WOBBLE_BURST then
-		tremblePulseTimer = tremblePulseTimer - dt
-		if tremblePulseTimer <= 0 then
-			tremblePulseTimer = randRange(WOBBLE_BURST_CD * 0.6, WOBBLE_BURST_CD * 1.4)
-			if math.random() < 0.55 then
-				tremblePulseActive = true
-				tremblePulseDecay  = randRange(0.07, 0.18)
-				tremblePulseX = randSign() * randRange(0.3, WOBBLE_BURST_MAG) * WOBBLE_STR
-				tremblePulseY = randSign() * randRange(0.2, WOBBLE_BURST_MAG * 0.7) * WOBBLE_STR
+function M.getMyHrp()
+	local c = player.Character
+	local hum = c and c:FindFirstChildOfClass("Humanoid")
+	local hrp = c and c:FindFirstChild("HumanoidRootPart")
+	if hum and hrp and hum.Health > 0 then return hrp end
+	return nil
+end
+
+function M.entryParts(e)
+	local model = e.model
+	if e.kind == "player" then model = e.player.Character end
+	if not model or not model.Parent then return nil end
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	local hrp = model:FindFirstChild("HumanoidRootPart")
+	if not hum or not hrp then return nil end
+	return model, hum, hrp
+end
+
+function M.entryAvailable(e)
+	local _, hum = M.entryParts(e)
+	return hum ~= nil and hum.Health > 0
+end
+
+function M.buildEntries()
+	local list = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		list[#list + 1] = {kind = "player", player = p, name = M.playerName(p), user = p.Name}
+	end
+	if T.npcs then
+		local myHrp = M.getMyHrp()
+		for model in pairs(humModels) do
+			if model.Parent and not Players:GetPlayerFromCharacter(model) then
+				local e = {kind = "npc", model = model, name = model.Name, user = model.Name}
+				local _, hum, hrp = M.entryParts(e)
+				if hum and hum.Health > 0 and (not myHrp or (hrp.Position - myHrp.Position).Magnitude <= CFG.SCAN_RANGE) then
+					list[#list + 1] = e
+				end
 			end
 		end
-		if tremblePulseActive then
-			tx = tx + tremblePulseX
-			ty = ty + tremblePulseY
-			tremblePulseX = tremblePulseX * (1 - tremblePulseDecay)
-			tremblePulseY = tremblePulseY * (1 - tremblePulseDecay)
-			if math.abs(tremblePulseX) < 0.005 and math.abs(tremblePulseY) < 0.005 then
-				tremblePulseActive = false
+	end
+	table.sort(list, function(a, b) return a.name:lower() < b.name:lower() end)
+	return list
+end
+
+function M.availableEntries()
+	local out = {}
+	for _, e in ipairs(M.buildEntries()) do
+		if M.entryAvailable(e) then out[#out + 1] = e end
+	end
+	return out
+end
+
+function M.isSel(e)
+	if not sel or sel.kind ~= e.kind then return false end
+	if e.kind == "player" then return sel.player == e.player end
+	return sel.model == e.model
+end
+
+function M.selectEntry(e, auto, silent)
+	sel = {kind = e.kind, player = e.player, model = e.model}
+	selAuto = auto == true
+	flashT = T.switchFx and 0.15 or 0
+	lostTimer, tChars, tCells = 0, 10, 10
+	if not silent and visible then
+		U.switchSound.TimePosition = 0
+		U.switchSound:Play()
+	end
+end
+
+function M.bestOther()
+	local myHrp = M.getMyHrp()
+	local best, bestD
+	for _, e in ipairs(M.buildEntries()) do
+		if not (e.kind == "player" and e.player == player) and M.entryAvailable(e) then
+			local _, _, hrp = M.entryParts(e)
+			local d = myHrp and (hrp.Position - myHrp.Position).Magnitude or 0
+			if not best or d < bestD then best, bestD = e, d end
+		end
+	end
+	return best
+end
+
+function M.autoSelect()
+	local other = M.bestOther()
+	if other then
+		M.selectEntry(other, true, true)
+	else
+		sel = {kind = "player", player = player}
+		selAuto = true
+		focus = nil
+	end
+end
+
+function M.cycleTarget(dir)
+	local list = M.availableEntries()
+	if #list == 0 then return end
+	local idx = 0
+	for i, e in ipairs(list) do if M.isSel(e) then idx = i end end
+	local nxt = idx == 0 and (dir > 0 and 1 or #list) or ((idx - 1 + dir) % #list) + 1
+	M.selectEntry(list[nxt], false)
+end
+
+function M.findMatches(q)
+	q = string.match(q, "^%s*(.-)%s*$"):lower()
+	if q == "" then return {} end
+	local pre, sub = {}, {}
+	for _, e in ipairs(M.buildEntries()) do
+		local a, b = e.name:lower(), e.user:lower()
+		if a:sub(1, #q) == q or b:sub(1, #q) == q then
+			pre[#pre + 1] = e
+		elseif a:find(q, 1, true) or b:find(q, 1, true) then
+			sub[#sub + 1] = e
+		end
+	end
+	for _, e in ipairs(sub) do pre[#pre + 1] = e end
+	return pre
+end
+
+function M.resolve()
+	if not sel then return nil end
+	local model, name, kind
+	if sel.kind == "player" then
+		local p = sel.player
+		if not p or p.Parent ~= Players then sel = nil return nil end
+		model, name, kind = p.Character, M.playerName(p), "Player"
+	else
+		model = sel.model
+		if not model or not model.Parent then sel = nil return nil end
+		name, kind = model.Name, "NPC"
+	end
+	local alive = model and model.Parent
+	local hum = alive and model:FindFirstChildOfClass("Humanoid") or nil
+	local hrp = alive and model:FindFirstChild("HumanoidRootPart") or nil
+	local state = "alive"
+	if alive and not hrp then state = "unloaded"
+	elseif not hum or not hrp then state = "spawn"
+	elseif hum.Health <= 0 then state = "dead" end
+	return {model = model, hum = hum, hrp = hrp, name = name, kind = kind, state = state}
+end
+
+function M.flatDist(a, b)
+	local x, z = a.X - b.X, a.Z - b.Z
+	return math.sqrt(x * x + z * z)
+end
+
+function M.showCell(cell, center)
+	local d = math.max(0, M.flatDist(cell.pos, center) - CFG.CELL * 0.7)
+	local detail, view = P.detail, P.view
+	if not T.farMap then detail, view = math.min(detail, 450), math.min(view, 450) end
+	if T.zoneMode then detail, view = CFG.ZONE_RADIUS + 60, CFG.ZONE_RADIUS + 60 end
+	local small = d <= detail and U.mapFolder or nil
+	local big = d <= view and U.mapFolder or nil
+	if cell.small.Parent ~= small then cell.small.Parent = small end
+	if cell.big.Parent ~= big then cell.big.Parent = big end
+end
+
+function M.getCell(pos)
+	local x, z = math.floor(pos.X / CFG.CELL), math.floor(pos.Z / CFG.CELL)
+	local key = x .. ":" .. z
+	local cell = cells[key]
+	if not cell then
+		cell = {pos = Vector3.new((x + 0.5) * CFG.CELL, 0, (z + 0.5) * CFG.CELL),
+			small = Instance.new("Folder"), big = Instance.new("Folder")}
+		cells[key] = cell
+		if renderCenter then M.showCell(cell, renderCenter) end
+	end
+	return cell
+end
+
+function M.sig(p)
+	local c, s = p.Position, p.Size
+	return string.format("%s,%d,%d,%d,%d,%d,%d", p.Name,
+		math.floor(c.X * 4), math.floor(c.Y * 4), math.floor(c.Z * 4),
+		math.floor(s.X * 4), math.floor(s.Y * 4), math.floor(s.Z * 4))
+end
+
+function M.wanted(p, center)
+	if worldParts[p] or not p.Parent then return nil end
+	local d = math.max(0, (p.Position - center).Magnitude - M.maxDim(p) * 0.5)
+	if T.zoneMode and d > CFG.ZONE_RADIUS + CFG.ZONE_MARGIN then return nil end
+	if p.Transparency >= 0.98 and not p:FindFirstChildWhichIsA("Decal") then return nil end
+	if M.isCharPart(p) or p:IsDescendantOf(workspace.CurrentCamera) then return nil end
+	if localFolder and p:IsDescendantOf(localFolder) then return nil end
+	return d
+end
+
+function M.startLoad(center)
+	loadedCenter = center
+	scanning = true
+	worldGen = worldGen + 1
+	local gen = worldGen
+	task.spawn(function()
+		local NB = 64
+		local buckets = {}
+		for i = 1, NB do buckets[i] = {} end
+		local snapshot = table.clone(partList)
+		local t0 = os.clock()
+		for i, p in ipairs(snapshot) do
+			local d = M.wanted(p, center)
+			if d then
+				local b = math.min(NB, math.floor(math.sqrt(d / 10000) * NB) + 1)
+				table.insert(buckets[b], p)
+			end
+			if i % 200 == 0 and os.clock() - t0 > CFG.SCAN_BUDGET * perf then
+				task.wait()
+				if gen ~= worldGen then return end
+				t0 = os.clock()
 			end
 		end
-	end
-
-	return tx, ty
-end
-
-local holdingM2 = false
-local holdingM1 = false
-
-local function startHold()
-	if not enabled then return end
-	if holding then return end
-	holding = true
-	currentTarget = nil
-	history = {}
-	lockOnTime = nil
-	reactionReady = false
-	reactionTimer = 0
-	overshootActive = false
-	jitterOffsetX = 0
-	jitterOffsetY = 0
-	jitterTimer = 0
-	jitterInterval = randRange(0.04, 0.09)
-	driftX = randSign() * randRange(0.001, CREEP)
-	driftY = randSign() * randRange(0.001, CREEP)
-	driftChangeTimer = randRange(0.12, 0.28)
-	trembleTimeX = math.random() * 100
-	trembleTimeY = math.random() * 100
-	tremblePulseTimer = randRange(0.1, WOBBLE_BURST_CD)
-end
-
-local function stopHold()
-	holding = false
-	history = {}
-	camHistory = {}
-	currentTarget = nil
-	lockOnTime = nil
-	reactionReady = false
-	overshootActive = false
-	if DRAW_DBG and debugDot then debugDot.Visible = false end
-end
-
-local b = UserInputService.InputBegan:Connect(function(i, gp)
-	if i.UserInputType == Enum.UserInputType.MouseButton2 and USE_RMB then
-		if gp then return end
-		holdingM2 = true
-		startHold()
-	end
-	if i.UserInputType == Enum.UserInputType.MouseButton1 and USE_LMB then
-		holdingM1 = true
-		startHold()
-	end
-end)
-
-local e = UserInputService.InputEnded:Connect(function(i, gp)
-	if i.UserInputType == Enum.UserInputType.MouseButton2 then
-		holdingM2 = false
-		if not SNAP_MODE and not holdingM1 then stopHold() end
-	end
-	if i.UserInputType == Enum.UserInputType.MouseButton1 then
-		holdingM1 = false
-		if not SNAP_MODE and not holdingM2 then stopHold() end
-	end
-end)
-
-local t = UserInputService.InputBegan:Connect(function(i, gp)
-	if gp then return end
-	if i.KeyCode == Enum.KeyCode.X then
-		enabled = not enabled
-		if not enabled then
-			holdingM1 = false
-			holdingM2 = false
-			stopHold()
+		local q = {}
+		for b = NB, 1, -1 do
+			for _, p in ipairs(buckets[b]) do
+				if not pendingSet[p] and not worldParts[p] then
+					q[#q + 1] = p
+					pendingSet[p] = true
+				end
+			end
 		end
-	end
-end)
-
-local function getMouse()
-	return UserInputService:GetMouseLocation()
-end
-
-local function isVisible(head, model)
-	local origin = camera.CFrame.Position
-	local direction = head.Position - origin
-	local rayParams = RaycastParams.new()
-	rayParams.FilterType = Enum.RaycastFilterType.Exclude
-	local exclude = {model}
-	if player.Character then table.insert(exclude, player.Character) end
-	rayParams.FilterDescendantsInstances = exclude
-	local result = workspace:Raycast(origin, direction, rayParams)
-	return result == nil
-end
-
-local function tryAddCandidate(char, myRoot, cursor, candidates, maxDist)
-	if not char then return end
-	local hum  = char:FindFirstChildOfClass("Humanoid")
-	local head = char:FindFirstChild("Head")
-	local root = char:FindFirstChild("HumanoidRootPart")
-	if not (hum and head and root) then return end
-	if hum.Health <= 0 then return end
-	local worldDist = (root.Position - myRoot.Position).Magnitude
-	if worldDist > maxDist then return end
-	local sp, vis = camera:WorldToViewportPoint(head.Position)
-	if not vis then return end
-	local screenPos  = Vector2.new(sp.X, sp.Y)
-	local screenDist = (screenPos - cursor).Magnitude
-	if screenDist > BUBBLE_R then return end
-	local visible = isVisible(head, char)
-	table.insert(candidates, {
-		head       = head,
-		screenPos  = screenPos,
-		screenDist = screenDist,
-		worldDist  = worldDist,
-		visible    = visible,
-	})
-end
-
-local function getCandidates(cursor)
-	local myChar = player.Character
-	local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
-	if not myRoot then return {} end
-	local candidates = {}
-
-	for _, p in Players:GetPlayers() do
-		if p == player then continue end
-		if isFriend(p) then continue end
-		tryAddCandidate(p.Character, myRoot, cursor, candidates, RANGE_CAP)
-	end
-
-	if SCAN_NPC then
-		local playerChars = {}
-		for _, p in Players:GetPlayers() do
-			if p.Character then playerChars[p.Character] = true end
-		end
-		for _, obj in workspace:GetChildren() do
-			if playerChars[obj] then continue end
-			if obj == myChar then continue end
-			if not obj:IsA("Model") then continue end
-			tryAddCandidate(obj, myRoot, cursor, candidates, NPC_RANGE_CAP)
-		end
-	end
-
-	table.sort(candidates, function(a, b2)
-		if a.visible ~= b2.visible then return a.visible end
-		return a.worldDist < b2.worldDist
+		for _, p in ipairs(queue) do q[#q + 1] = p end
+		queue, loadTotal = q, #q
+		scanning = false
 	end)
-	return candidates
 end
 
-local function findTarget(cursor)
-	local candidates = getCandidates(cursor)
-	if #candidates == 0 then
-		currentTarget = nil
-		currentTargetVisible = false
-		lockOnTime = nil
-		reactionReady = false
-		return nil, nil
-	end
-	if currentTarget ~= candidates[1].head then
-		currentTarget = candidates[1].head
-		history = {}
-		lockOnTime = tick()
-		reactionReady = false
-		reactionTimer = 0
-		overshootActive = false
-		if math.random() < SPIKE_CHANCE then
-			overshootActive = true
-			overshootDirX = randSign() * randRange(0.4, SPIKE_MAG * 10)
-			overshootDirY = randSign() * randRange(0.2, SPIKE_MAG * 5)
-			overshootDecay = randRange(0.06, 0.13)
-		end
-	end
-	currentTargetVisible = candidates[1].visible
-	return currentTarget, candidates[1].screenPos
-end
-
-local function getVelocity()
-	if #history < 2 then return Vector3.new(0,0,0) end
-	local totalVel    = Vector3.new(0,0,0)
-	local totalWeight = 0
-	for i = 2, #history do
-		local a, b2 = history[i-1], history[i]
-		local dt2 = math.max(b2.t - a.t, 0.001)
-		local vel  = (b2.pos - a.pos) / dt2
-		local w    = i / #history
-		totalVel    = totalVel + vel * w
-		totalWeight = totalWeight + w
-	end
-	return totalVel / totalWeight
-end
-
-local function getSettleMultiplier(cursor, headScreenPos)
-	if not lockOnTime or not reactionReady then return 0 end
-	local elapsed = tick() - lockOnTime - INPUT_LAG
-	if elapsed < 0 then return 0 end
-	local screenDist = headScreenPos and (headScreenPos - cursor).Magnitude or math.huge
-	local timeRatio  = math.clamp(elapsed / SETTLE_WINDOW, 0, 1)
-	local distRatio  = math.clamp(1 - (screenDist / SETTLE_THRESH), 0, 1)
-	local progress   = math.max(timeRatio, distRatio)
-	local eased      = 1 - (1 - progress)^2
-	return RAMP_IN + (RAMP_OUT - RAMP_IN) * eased
-end
-
-local conn = RunService.RenderStepped:Connect(function(dt)
-	local cursor = getMouse()
-
-	if DRAW_DBG and ring then
-		ring.Position = UDim2.fromOffset(cursor.X, cursor.Y)
-	end
-
-	if not enabled then return end
-	if not player.Character then return end
-
-	if SNAP_MODE then
-		local candidates = getCandidates(cursor)
-		if #candidates > 0 then
-			startHold()
-		else
-			if not holdingM2 then
-				stopHold()
+function M.quickZone(center)
+	quickCenter = center
+	local params = OverlapParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = rayParams.FilterDescendantsInstances
+	local found, dist = {}, {}
+	for _, p in ipairs(workspace:GetPartBoundsInRadius(center, CFG.ZONE_RADIUS + CFG.ZONE_MARGIN, params)) do
+		if not p:IsA("Terrain") and not worldParts[p] and not pendingSet[p] then
+			local d = M.wanted(p, center)
+			if d then
+				found[#found + 1] = p
+				dist[p] = d
 			end
 		end
 	end
+	table.sort(found, function(a, b) return dist[a] > dist[b] end)
+	for _, p in ipairs(found) do
+		queue[#queue + 1] = p
+		pendingSet[p] = true
+	end
+	loadTotal = loadTotal + #found
+end
 
-	if not holding then history = {} return end
+function M.clonePart(real, center)
+	if not M.wanted(real, center) then return end
+	local sig
+	if workspace.StreamingEnabled and real.Anchored then
+		sig = M.sig(real)
+		if sigSet[sig] then return end
+	end
+	local wasArch = real.Archivable
+	if not wasArch then real.Archivable = true end
+	local ok, c = pcall(real.Clone, real)
+	if not wasArch then real.Archivable = false end
+	if not ok or not c then return end
+	for _, ch in ipairs(c:GetChildren()) do
+		if not (ch:IsA("DataModelMesh") or ch:IsA("Decal") or ch:IsA("SurfaceAppearance")) then
+			ch:Destroy()
+		end
+	end
+	c.Anchored = true
+	c.CanCollide = false
+	c.CanTouch = false
+	c.CanQuery = false
+	c.CastShadow = false
 
-	if lockOnTime and not reactionReady then
-		reactionTimer = reactionTimer + dt
-		if reactionTimer >= INPUT_LAG then
-			reactionReady = true
+	local size = M.maxDim(real)
+	local folder
+	if size >= CFG.HUGE_SIZE then
+		folder = U.mapFolder
+	else
+		local cell = M.getCell(real.Position)
+		folder = size >= CFG.BIG_SIZE and cell.big or cell.small
+	end
+	if folder == U.mapFolder or folder.Parent then
+		batch[#batch + 1] = {real, c, folder}
+	else
+		c.Parent = folder
+	end
+
+	worldParts[real] = c
+	worldCount = worldCount + 1
+	if sig then
+		sigSet[sig] = true
+		sigOf[real] = sig
+	end
+	if not real.Anchored then dynamicParts[real] = c end
+end
+
+function M.flushBatch(force)
+	if #batch == 0 or (not force and os.clock() - batchT < (T.zoneMode and 0.08 or CFG.BATCH_TIME)) then return end
+	for _, b in ipairs(batch) do
+		if worldParts[b[1]] == b[2] then b[2].Parent = b[3] end
+	end
+	batch = {}
+	batchT = os.clock()
+end
+
+function M.processMap(dt, center)
+	if not scanning and #addedBuf > 0 then
+		for _, p in ipairs(addedBuf) do
+			if not pendingSet[p] then
+				table.insert(queue, p)
+				pendingSet[p] = true
+				loadTotal = loadTotal + 1
+			end
+		end
+		addedBuf = {}
+	end
+	local budget = CFG.LOAD_BUDGET
+	if T.zoneMode then
+		budget = firstLoad and CFG.ZONE_FIRST_BUDGET or CFG.ZONE_BUDGET
+		if dt > 1 / 45 then budget = budget * 0.6 end
+	elseif not firstLoad then
+		budget = CFG.IDLE_BUDGET
+	end
+	-- si el juego empieza a lagear, se reparte la carga en mas frames
+	budget = budget * math.max(perf, 0.35)
+	local t0 = os.clock()
+	local zoneCenter = T.zoneMode and center or loadedCenter or center
+	while #queue > 0 and worldCount < CFG.MAX_PARTS and os.clock() - t0 < budget do
+		local p = table.remove(queue)
+		pendingSet[p] = nil
+		M.clonePart(p, zoneCenter)
+	end
+	if #queue == 0 and not scanning then
+		firstLoad = false
+		loadTotal = 0
+	end
+	M.flushBatch(#queue == 0)
+
+	if scanIdx > #partList then scanIdx = 1 end
+	local slice = math.max(60, math.floor(P.slice * perf))
+	local last = math.min(scanIdx + slice - 1, #partList)
+	for i = scanIdx, last do
+		local real = partList[i]
+		local c = real and worldParts[real]
+		if c then
+			if T.zoneMode and (c.Position - center).Magnitude - M.maxDim(c) * 0.5 > CFG.ZONE_RADIUS * CFG.ZONE_KEEP then
+				M.removeWorldPart(real)
+			elseif real.Parent then
+				if real.Anchored and c.CFrame ~= real.CFrame then c.CFrame = real.CFrame end
+				if c.Transparency ~= real.Transparency then c.Transparency = real.Transparency end
+				if c.Color ~= real.Color then c.Color = real.Color end
+				if c.Material ~= real.Material then c.Material = real.Material end
+			end
+		end
+	end
+	scanIdx = last + 1
+end
+
+function M.buildTile(tx, tz, yBase)
+	local origin = Vector3.new(tx * 64, yBase - 96, tz * 64)
+	local mats, occ = workspace.Terrain:ReadVoxels(Region3.new(origin, origin + Vector3.new(64, 160, 64)), 4)
+	local size = mats.Size
+	local folder = Instance.new("Folder")
+	local ground, water = {}, {}
+	for x = 1, size.X do
+		for z = 1, size.Z do
+			local i = (x - 1) * size.Z + z
+			for y = size.Y, 1, -1 do
+				local m, o = mats[x][y][z], occ[x][y][z]
+				if m ~= Enum.Material.Air and o > 0.05 then
+					local h = origin.Y + (y - 1) * 4 + math.max(1, math.floor(o * 4 + 0.5))
+					if m == Enum.Material.Water then
+						water[i] = water[i] or {m = m, h = h}
+					else
+						ground[i] = {m = m, h = h}
+						break
+					end
+				end
+			end
+		end
+	end
+	local function emit(map, isWater)
+		local used = {}
+		local function same(x, z, c)
+			local i = (x - 1) * size.Z + z
+			local o = map[i]
+			return o and not used[i] and o.m == c.m and o.h == c.h
+		end
+		local function height(x, z, fallback)
+			if x < 1 or z < 1 or x > size.X or z > size.Z then return fallback - 16 end
+			local o = map[(x - 1) * size.Z + z]
+			return o and o.h or fallback - 16
+		end
+		for x = 1, size.X do
+			for z = 1, size.Z do
+				local c = map[(x - 1) * size.Z + z]
+				if c and same(x, z, c) then
+					local d, w = 1, 1
+					while z + d <= size.Z and same(x, z + d, c) do d = d + 1 end
+					while x + w <= size.X do
+						local full = true
+						for k = 0, d - 1 do
+							if not same(x + w, z + k, c) then full = false break end
+						end
+						if not full then break end
+						w = w + 1
+					end
+					for a = 0, w - 1 do
+						for k = 0, d - 1 do used[(x + a - 1) * size.Z + z + k] = true end
+					end
+					local low = c.h - 4
+					for a = 0, w - 1 do
+						low = math.min(low, height(x + a, z - 1, c.h), height(x + a, z + d, c.h))
+					end
+					for k = 0, d - 1 do
+						low = math.min(low, height(x - 1, z + k, c.h), height(x + w, z + k, c.h))
+					end
+					local thick = isWater and 1 or math.clamp(c.h - low, 4, 96)
+					local part = Instance.new("Part")
+					part.Anchored = true
+					part.CanCollide = false
+					part.CanQuery = false
+					part.CanTouch = false
+					part.CastShadow = false
+					part.TopSurface = Enum.SurfaceType.Smooth
+					part.Size = Vector3.new(w * 4, thick, d * 4)
+					part.Position = Vector3.new(origin.X + (x - 1) * 4 + w * 2, c.h - thick / 2,
+						origin.Z + (z - 1) * 4 + d * 2)
+					if isWater then
+						part.Color = workspace.Terrain.WaterColor
+						part.Transparency = 0.4
+					else
+						pcall(function()
+							part.Material = c.m
+							part.Color = workspace.Terrain:GetMaterialColor(c.m)
+						end)
+					end
+					part.Parent = folder
+				end
+			end
+		end
+	end
+	emit(ground, false)
+	emit(water, true)
+	return folder
+end
+
+function M.updateTerrain(center)
+	local radius = T.zoneMode and CFG.ZONE_RADIUS + 32 or (T.antiLag and 256 or 512)
+	local yBase = math.floor(center.Y / 32) * 32
+	if os.clock() - terrainT > 0.3 then
+		terrainT = os.clock()
+		local need = {}
+		local reach = math.ceil(radius / 64)
+		local cx, cz = math.floor(center.X / 64), math.floor(center.Z / 64)
+		for tx = cx - reach, cx + reach do
+			for tz = cz - reach, cz + reach do
+				local d = M.flatDist(Vector3.new(tx * 64 + 32, 0, tz * 64 + 32), center)
+				local tile = terrainTiles[tx .. ":" .. tz]
+				if d <= radius and (not tile or math.abs(tile.y - yBase) > 32) then
+					need[#need + 1] = {x = tx, z = tz, d = d}
+				end
+			end
+		end
+		table.sort(need, function(a, b) return a.d > b.d end)
+		terrainQueue = need
+		for key, tile in pairs(terrainTiles) do
+			if M.flatDist(tile.pos, center) > radius + 128 then
+				tile.folder:Destroy()
+				terrainTiles[key] = nil
+			end
+		end
+	end
+	local t0 = os.clock()
+	-- maximo un tile por frame cuando hay lag, para no congelar
+	local tileBudget = 0.004 * math.max(perf, 0.4)
+	while #terrainQueue > 0 and os.clock() - t0 < tileBudget do
+		local n = table.remove(terrainQueue)
+		local key = n.x .. ":" .. n.z
+		local folder = M.buildTile(n.x, n.z, yBase)
+		folder.Parent = U.terrainFolder
+		if terrainTiles[key] then terrainTiles[key].folder:Destroy() end
+		terrainTiles[key] = {folder = folder, y = yBase, pos = Vector3.new(n.x * 64 + 32, 0, n.z * 64 + 32)}
+	end
+end
+
+function M.clearWorld(alsoChars)
+	worldGen = worldGen + 1
+	for _, c in pairs(worldParts) do c:Destroy() end
+	for _, cell in pairs(cells) do
+		cell.small:Destroy()
+		cell.big:Destroy()
+	end
+	U.mapFolder:ClearAllChildren()
+	cells, batch, addedBuf = {}, {}, {}
+	worldParts, dynamicParts, pendingSet, queue = {}, {}, {}, {}
+	sigSet, sigOf = {}, {}
+	scanIdx = 1
+	worldCount, loadTotal = 0, 0
+	loadedCenter, scanning, firstLoad = nil, false, true
+	quickCenter = nil
+	U.terrainFolder:ClearAllChildren()
+	terrainTiles, terrainQueue, terrainT = {}, {}, 0
+	if alsoChars then
+		for _, d in pairs(charClones) do d.clone:Destroy() end
+		charClones, charFailed = {}, {}
+		for model in pairs(humModels) do charDirty[model] = os.clock() end
+		tChars = 10
+	end
+end
+
+function M.buildCharClone(model)
+	local fixed, rp = {}, {}
+	for _, d in ipairs(model:GetDescendants()) do
+		if not d.Archivable and pcall(function() d.Archivable = true end) then fixed[#fixed + 1] = d end
+		if d:IsA("BasePart") then rp[#rp + 1] = d end
+	end
+	local wasArch = model.Archivable
+	pcall(function() model.Archivable = true end)
+	local ok, clone = pcall(model.Clone, model)
+	pcall(function() model.Archivable = wasArch end)
+	for _, d in ipairs(fixed) do pcall(function() d.Archivable = false end) end
+	if not ok or not clone then return nil end
+
+	local all = clone:GetDescendants()
+	local cp = {}
+	for _, d in ipairs(all) do if d:IsA("BasePart") then cp[#cp + 1] = d end end
+	if #rp ~= #cp then clone:Destroy() return nil end
+	for i = 1, #rp do
+		if rp[i].Name ~= cp[i].Name then clone:Destroy() return nil end
+	end
+
+	local realBones, cloneBones, bones = {}, {}, {}
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("Bone") then realBones[#realBones + 1] = d end
+	end
+	for _, d in ipairs(all) do
+		if d:IsA("Bone") then cloneBones[#cloneBones + 1] = d end
+	end
+	if #realBones == #cloneBones then
+		for i = 1, #realBones do bones[i] = {realBones[i], cloneBones[i]} end
+	end
+
+	for _, d in ipairs(all) do
+		if d:IsA("BaseScript") or d:IsA("ModuleScript") or d:IsA("BillboardGui") or d:IsA("Sound")
+			or d:IsA("Animator") or d:IsA("ParticleEmitter") or d:IsA("ForceField") then
+			d:Destroy()
+		elseif d:IsA("Humanoid") then
+			pcall(function()
+				d.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+				d.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+				d.BreakJointsOnDeath = false
+				d.RequiresNeck = false
+				d.EvaluateStateMachine = false
+			end)
 		end
 	end
 
-	jitterTimer = jitterTimer + dt
-	if jitterTimer >= jitterInterval then
-		jitterTimer = 0
-		jitterInterval = randRange(0.04, 0.09)
-		jitterOffsetX = randSign() * randRange(0, NUDGE_AMP)
-		jitterOffsetY = randSign() * randRange(0, NUDGE_AMP * 0.6)
+	local list = {}
+	for i = 1, #rp do
+		cp[i].Anchored = true
+		cp[i].CanCollide = false
+		cp[i].CastShadow = false
+		cp[i].CFrame = rp[i].CFrame
+		list[i] = {rp[i], cp[i]}
 	end
-
-	driftChangeTimer = driftChangeTimer - dt
-	if driftChangeTimer <= 0 then
-		driftX = randSign() * randRange(0.001, CREEP)
-		driftY = randSign() * randRange(0.001, CREEP)
-		driftChangeTimer = randRange(0.12, 0.28)
-	end
-
-	local tremX, tremY = updateTremble(dt)
-
-	local head, headScreenPos = findTarget(cursor)
-	if not head then
-		if DRAW_DBG and debugDot then debugDot.Visible = false end
-		history = {}
-		if WOBBLE_ON and math.abs(tremX) > 0.02 then
-			mousemoverel(tremX * 0.15, tremY * 0.15)
+	if #bones > 0 then
+		for _, d in ipairs(clone:GetDescendants()) do
+			if d:IsA("JointInstance") or d:IsA("WeldConstraint") or d:IsA("Constraint") then d:Destroy() end
 		end
+		clone.Parent = U.skinFolder
+	else
+		clone.Parent = U.charFolder
+	end
+	local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or rp[1]
+	return {clone = clone, pairs = list, bones = bones, root = root, smooth = root and root.CFrame,
+		model = model, isPlayer = Players:GetPlayerFromCharacter(model) ~= nil, slot = math.random(0, 1)}
+end
+
+function M.poseChars(dt, selModel)
+	poseFrame = poseFrame + 1
+	local alpha = damp(30, math.min(dt, 0.1))
+	local alphaSlow = damp(30, math.min(dt * 2, 0.1))
+	for _, data in pairs(charClones) do
+		local root = data.root
+		if root and root.Parent then
+			-- con lag, los NPC lejanos se actualizan cada 2 frames (jugadores y camara siempre)
+			local skip = perf < 0.8 and not data.isPlayer and data.model ~= selModel
+				and (poseFrame + data.slot) % 2 == 1
+			if not skip then
+				local a = (perf < 0.8 and not data.isPlayer and data.model ~= selModel) and alphaSlow or alpha
+				local real = root.CFrame
+				if (real.Position - data.smooth.Position).Magnitude > 12 then
+					data.smooth = real
+				else
+					data.smooth = data.smooth:Lerp(real, a)
+				end
+				local shift = data.smooth * real:Inverse()
+				for _, pr in ipairs(data.pairs) do
+					if pr[1].Parent then pr[2].CFrame = shift * pr[1].CFrame end
+				end
+				for _, b in ipairs(data.bones) do b[2].Transform = b[1].Transform end
+			end
+		end
+	end
+end
+
+function M.smoothCF(model, hrp)
+	local data = charClones[model]
+	if data and data.root == hrp then return data.smooth end
+	return hrp.CFrame
+end
+
+function M.refreshChars(center)
+	local now = os.clock()
+	local selModel
+	if sel then
+		if sel.kind == "player" then selModel = sel.player and sel.player.Character
+		else selModel = sel.model end
+	end
+	local filter = {workspace.CurrentCamera}
+	if localFolder then filter[#filter + 1] = localFolder end
+
+	local cands, npcs = {}, {}
+	for model in pairs(humModels) do
+		filter[#filter + 1] = model
+		local root = model.Parent and (model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+			or model:FindFirstChildWhichIsA("BasePart", true))
+		if root then
+			local d = (root.Position - center).Magnitude
+			if model == selModel or model == player.Character or Players:GetPlayerFromCharacter(model) then
+				cands[#cands + 1] = {model, d}
+			elseif d <= P.npcRange then
+				npcs[#npcs + 1] = {model, d}
+			end
+		end
+	end
+	table.sort(npcs, function(a, b) return a[2] < b[2] end)
+	for i = 1, math.min(#npcs, P.maxNpcs) do cands[#cands + 1] = npcs[i] end
+
+	local keep, builds = {}, 0
+	local maxBuilds = perf < 0.7 and 2 or 6
+	for _, c in ipairs(cands) do
+		local model = c[1]
+		keep[model] = true
+		local data = charClones[model]
+		local dirty = charDirty[model]
+		local needs = not data or (dirty ~= nil and now - dirty > 0.1)
+		if needs and data then
+			local i, same = 0, true
+			for _, d in ipairs(model:GetDescendants()) do
+				if d:IsA("BasePart") then
+					i = i + 1
+					if not data.pairs[i] or data.pairs[i][1] ~= d then same = false break end
+				end
+			end
+			if same and i == #data.pairs then
+				needs = false
+				charDirty[model] = nil
+			end
+		end
+		local isPlayer = Players:GetPlayerFromCharacter(model) ~= nil
+		if needs and (isPlayer or builds < maxBuilds) and not (charFailed[model] and now - charFailed[model] < 1) then
+			if not isPlayer then builds = builds + 1 end
+			local nd = M.buildCharClone(model)
+			if nd then
+				if data then data.clone:Destroy() end
+				charClones[model] = nd
+				data = nd
+				charDirty[model], charFailed[model] = nil, nil
+			else
+				charFailed[model] = now
+			end
+		end
+	end
+	for model, data in pairs(charClones) do
+		for _, pr in ipairs(data.pairs) do
+			if pr[2].Transparency ~= pr[1].Transparency then pr[2].Transparency = pr[1].Transparency end
+		end
+		if not keep[model] then
+			data.clone:Destroy()
+			charClones[model] = nil
+		end
+	end
+	rayParams.FilterDescendantsInstances = filter
+end
+
+function M.updateLighting(center)
+	local ambient, color, bg, dir
+	if T.fullBright then
+		dir = Vector3.new(-0.35, -1, -0.25)
+		color = Color3.fromRGB(255, 250, 240)
+		ambient = Color3.fromRGB(205, 205, 210)
+		bg = Color3.fromRGB(135, 175, 215)
+	else
+		local sun = Lighting:GetSunDirection()
+		local day = math.clamp(sun.Y * 3, 0, 1)
+		dir = sun.Y > 0 and -sun or -Lighting:GetMoonDirection()
+		color = Color3.fromRGB(70, 80, 110):Lerp(Color3.fromRGB(255, 244, 225), day)
+		ambient = Color3.fromRGB(60, 64, 82):Lerp(Lighting.OutdoorAmbient:Lerp(Color3.new(1, 1, 1), 0.15), day)
+		bg = Color3.fromRGB(8, 12, 22):Lerp(Color3.fromRGB(135, 175, 215), day)
+	end
+
+	local r, g, b = 0, 0, 0
+	if T.lights and center then
+		for light in pairs(lightSet) do
+			local holder = light.Parent
+			if light.Enabled and holder then
+				local pos
+				if holder:IsA("BasePart") then pos = holder.Position
+				elseif holder:IsA("Attachment") then pos = holder.WorldPosition end
+				if pos then
+					local d = (pos - center).Magnitude
+					local range = math.max(light.Range * 1.5, 1)
+					if d < range then
+						local w = (1 - d / range) * math.clamp(light.Brightness, 0, 3) * 0.12
+						r, g, b = r + light.Color.R * w, g + light.Color.G * w, b + light.Color.B * w
+					end
+				end
+			end
+		end
+		r, g, b = math.min(r, 0.35), math.min(g, 0.35), math.min(b, 0.35)
+	end
+
+	U.viewport.LightDirection = dir
+	U.viewport.LightColor = color
+	U.viewport.BackgroundColor3 = bg
+	U.viewport.Ambient = Color3.new(math.min(1, ambient.R + r), math.min(1, ambient.G + g), math.min(1, ambient.B + b))
+end
+
+function M.updateListener(res)
+	if T.listen and visible and res and res.state == "alive" then
+		listening = true
+		local cf = CFrame.new(res.hrp.Position + Vector3.new(0, 1.5, 0)) * U.vpCamera.CFrame.Rotation
+		SoundService:SetListener(Enum.ListenerType.CFrame, cf)
+	elseif listening then
+		listening = false
+		SoundService:SetListener(Enum.ListenerType.Camera)
+	end
+end
+
+function M.getBBox(model, hrp, now)
+	local c = bboxCache[model]
+	if not c or now - c.t > 0.25 then
+		local ok, bcf, bsz = pcall(model.GetBoundingBox, model)
+		if not ok then return nil end
+		-- solo se guarda la altura del centro respecto al torso (X/Z siempre quedan en el torso)
+		local goalY = hrp.CFrame:ToObjectSpace(bcf).Position.Y
+		c = {y = c and c.y or goalY, goalY = goalY, size = c and c.size or bsz, goalSize = bsz,
+			t = now, last = c and c.last or now}
+		bboxCache[model] = c
+	end
+	-- suavizado por tiempo (no por frame), el box nunca se queda atras ni se congela
+	local step = math.min(now - c.last, 0.1)
+	c.last = now
+	local a = damp(8, step)
+	c.y = c.y + (c.goalY - c.y) * a
+	c.size = c.size:Lerp(c.goalSize, a)
+	return M.smoothCF(model, hrp) * CFrame.new(0, c.y, 0), c.size
+end
+
+function M.collectTargets(center, now)
+	local list = {}
+	for model in pairs(humModels) do
+		local hum = model.Parent and model:FindFirstChildOfClass("Humanoid")
+		local hrp = hum and model:FindFirstChild("HumanoidRootPart")
+		if hrp and hum.Health > 0 then
+			local p = Players:GetPlayerFromCharacter(model)
+			local tg = {model = model, hrp = hrp, isMe = model == player.Character, isNpc = p == nil,
+				name = p and M.playerName(p) or model.Name}
+			if (T.boxWin or T.boxWorld) and (p or T.boxNpc) then tg.bcf, tg.bsz = M.getBBox(model, hrp, now) end
+			list[#list + 1] = tg
+		end
+	end
+	return list
+end
+
+U.winCore = make("Part", {Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false,
+	Material = Enum.Material.Neon, CastShadow = false})
+U.winGlow = U.winCore:Clone()
+U.winGlow.Transparency = 0.8
+U.winBall = U.winCore:Clone()
+U.winBall.Shape = Enum.PartType.Ball
+U.winBall.Size = Vector3.new(0.55, 0.55, 0.55)
+U.winBall.Color = Color3.new(1, 1, 1)
+
+function M.hideWinLaser()
+	U.winCore.Parent, U.winGlow.Parent, U.winBall.Parent = nil, nil, nil
+end
+
+function M.updateWinLaser(res, myHrp, now)
+	if not (T.laserWin and res and res.state == "alive" and myHrp and res.hrp ~= myHrp) then
+		M.hideWinLaser()
 		return
 	end
+	local a = myHrp.Position + Vector3.new(0, 0.5, 0)
+	local b = res.hrp.Position + Vector3.new(0, 0.5, 0)
+	local len = (b - a).Magnitude
+	if len < 0.6 then M.hideWinLaser() return end
+	local cf = CFrame.lookAt((a + b) / 2, b)
+	local pulse = 0.4 + 0.1 * math.sin(now * 6)
+	U.winCore.Size, U.winCore.CFrame, U.winCore.Color = Vector3.new(0.12, 0.12, len), cf, M.accent()
+	U.winGlow.Size, U.winGlow.CFrame, U.winGlow.Color = Vector3.new(pulse, pulse, len), cf, M.accent()
+	U.winBall.CFrame = CFrame.new(a:Lerp(b, (now * 0.7) % 1))
+	U.winCore.Parent, U.winGlow.Parent, U.winBall.Parent = U.fxFolder, U.fxFolder, U.fxFolder
+end
 
-	if DRAW_DBG and debugDot and headScreenPos then
-		debugDot.Visible = true
-		debugDot.Position = UDim2.fromOffset(headScreenPos.X, headScreenPos.Y)
+local wl, wbs = {}, {}
+
+function M.getLocalFolder()
+	if not localFolder or not localFolder.Parent then
+		localFolder = make("Folder", {Name = "FNAF_LocalFX"}, workspace)
+		wl, wbs = {}, {}
 	end
+	return localFolder
+end
 
-	if not reactionReady then return end
+function M.clearWorldBoxes()
+	for _, box in pairs(wbs) do box:Destroy() end
+	wbs = {}
+end
 
-	local t2 = tick()
-	table.insert(history, {pos = head.Position, t = t2})
-	if #history > 12 then table.remove(history, 1) end
+function M.destroyWorldFX()
+	if localFolder then localFolder:Destroy() end
+	localFolder = nil
+	wl, wbs = {}, {}
+end
 
-	local camPos = camera.CFrame.Position
-	table.insert(camHistory, {pos = camPos, t = t2})
-	if #camHistory > 8 then table.remove(camHistory, 1) end
+function M.updateWorldLaser(res, myHrp, now)
+	if not (T.laserWorld and res and res.state == "alive" and myHrp and res.hrp ~= myHrp) then
+		if wl.beam then wl.beam.Enabled, wl.glow.Enabled = false, false end
+		return
+	end
+	local f = M.getLocalFolder()
+	if not (wl.beam and wl.beam.Parent) then
+		local props = {Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false,
+			Transparency = 1, Size = Vector3.new(0.2, 0.2, 0.2)}
+		wl.a = make("Part", props, f)
+		wl.b = make("Part", props, f)
+		wl.beam = make("Beam", {Attachment0 = make("Attachment", {}, wl.a), Attachment1 = make("Attachment", {}, wl.b),
+			FaceCamera = true, LightEmission = 1, LightInfluence = 0, Segments = 1,
+			Transparency = NumberSequence.new(0.05)}, f)
+		wl.glow = wl.beam:Clone()
+		wl.glow.Width0, wl.glow.Width1 = 0.5, 0.5
+		wl.glow.Transparency = NumberSequence.new(0.8)
+		wl.glow.Parent = f
+	end
+	wl.a.CFrame = CFrame.new(myHrp.Position + Vector3.new(0, 0.5, 0))
+	wl.b.CFrame = CFrame.new(res.hrp.Position + Vector3.new(0, 0.5, 0))
+	local w = 0.2 + 0.05 * math.sin(now * 6)
+	wl.beam.Color = ColorSequence.new(M.accent())
+	wl.beam.Width0, wl.beam.Width1 = w, w
+	wl.glow.Color = wl.beam.Color
+	wl.beam.Enabled, wl.glow.Enabled = true, true
+end
 
-	local vel       = getVelocity()
-	local predicted = head.Position + vel * FCAST
-
-	local camVelOffset = Vector3.new(0, 0, 0)
-	if SELF_COMP and #camHistory >= 2 then
-		local ca = camHistory[1]
-		local cb = camHistory[#camHistory]
-		local camDt = math.max(cb.t - ca.t, 0.001)
-		local camVel = (cb.pos - ca.pos) / camDt
-		local camSpeed = camVel.Magnitude
-		if camSpeed > 0.05 then
-			camVelOffset = -camVel * (FCAST * SELF_COMP_W)
+function M.updateWorldBoxes(targets)
+	if not T.boxWorld then return end
+	local f = M.getLocalFolder()
+	local seen = {}
+	for _, tg in ipairs(targets) do
+		if not tg.isMe and tg.bcf and (not tg.isNpc or T.boxNpc) then
+			seen[tg.model] = true
+			local box = wbs[tg.model]
+			if not (box and box.Parent) then
+				box = make("BoxHandleAdornment", {AlwaysOnTop = true, ZIndex = 1, Transparency = 0.85}, f)
+				wbs[tg.model] = box
+			end
+			box.Adornee = tg.hrp
+			box.Size = Vector3.new(math.clamp(tg.bsz.X, 1.2, 2.6), math.clamp(tg.bsz.Y, 2, 7), math.clamp(tg.bsz.Z, 1.2, 2.6))
+			box.CFrame = tg.hrp.CFrame:ToObjectSpace(tg.bcf)
+			box.Color3 = M.accent()
 		end
 	end
-	local finalPredicted = predicted + camVelOffset
-
-	local sp, vis = camera:WorldToViewportPoint(finalPredicted)
-	if not vis then return end
-
-	local diffX = sp.X - cursor.X
-	local diffY = sp.Y - cursor.Y
-
-	local smoothX, smoothY, minSpX, minSpY
-	if currentTargetVisible then
-		smoothX = GLIDE_H
-		smoothY = GLIDE_V
-		minSpX  = FLOOR_X
-		minSpY  = FLOOR_Y
-	else
-		smoothX = GLIDE_H2
-		smoothY = GLIDE_V2
-		minSpX  = FLOOR_X2
-		minSpY  = FLOOR_Y2
-	end
-
-	local settleMultiplier = getSettleMultiplier(cursor, headScreenPos)
-	local adjustedSmoothX  = smoothX * settleMultiplier
-	local adjustedSmoothY  = smoothY * settleMultiplier
-
-	local dx = diffX * adjustedSmoothX
-	local dy = diffY * adjustedSmoothY
-
-	if overshootActive then
-		dx = dx + overshootDirX
-		dy = dy + overshootDirY
-		overshootDirX = overshootDirX * (1 - overshootDecay)
-		overshootDirY = overshootDirY * (1 - overshootDecay)
-		if math.abs(overshootDirX) < 0.01 and math.abs(overshootDirY) < 0.01 then
-			overshootActive = false
+	for model, box in pairs(wbs) do
+		if not seen[model] then
+			box:Destroy()
+			wbs[model] = nil
 		end
 	end
+end
 
-	local screenDist = headScreenPos and (headScreenPos - cursor).Magnitude or math.huge
-	local isSettled  = screenDist < SETTLE_THRESH * 1.5
+function M.project(p, camCF, fovTan, aspect, size)
+	local rel = camCF:PointToObjectSpace(p)
+	if rel.Z > -0.05 then return nil end
+	local d = -rel.Z
+	return Vector2.new((rel.X / (d * fovTan * aspect) * 0.5 + 0.5) * size.X, (0.5 - rel.Y / (d * fovTan) * 0.5) * size.Y)
+end
 
-	if isSettled then
-		dx = dx + jitterOffsetX * 0.4
-		dy = dy + jitterOffsetY * 0.4
-		dx = dx + driftX
-		dy = dy + driftY
+function M.hideWinBoxes(from)
+	for i = from or 1, #boxPool do boxPool[i].frame.Visible = false end
+	if not from then U.arrow.Visible, U.youDist.Visible = false, false end
+end
+
+function M.updateArrow(myHrp, camCF, fovTan, aspect, size, label)
+	local pt = M.project(myHrp.Position, camCF, fovTan, aspect, size)
+	if pt and pt.X > 0 and pt.Y > 0 and pt.X < size.X and pt.Y < size.Y then
+		U.arrow.Visible, U.youDist.Visible = false, false
+		return
+	end
+	local rel = camCF:PointToObjectSpace(myHrp.Position)
+	local dx, dy = rel.X, rel.Y
+	local len = math.sqrt(dx * dx + dy * dy)
+	if len < 1e-3 then dx, dy, len = 0, -1, 1 end
+	dx, dy = dx / len, dy / len
+	local k = math.min((size.X / 2 - 18) / math.max(math.abs(dx), 1e-4), (size.Y / 2 - 18) / math.max(math.abs(dy), 1e-4))
+	local x, y = size.X / 2 + dx * k, size.Y / 2 - dy * k
+	U.arrow.Position = UDim2.fromOffset(x, y)
+	U.arrow.Rotation = math.deg(math.atan2(dx, dy))
+	U.arrow.Visible = true
+	U.youDist.Text = label
+	U.youDist.Position = UDim2.fromOffset(math.clamp(x, 46, size.X - 46), y + (y > size.Y / 2 and -16 or 16))
+	U.youDist.Visible = T.names
+end
+
+function M.updateWinBoxes(targets, res, myHrp, now)
+	local size = U.screen.AbsoluteSize
+	if not T.boxWin or size.X < 10 then M.hideWinBoxes() return end
+	local fovTan = math.tan(math.rad(U.vpCamera.FieldOfView) / 2)
+	local aspect = size.X / size.Y
+	local camCF = U.vpCamera.CFrame
+	local selModel = res and res.model
+
+	local youText = "YOU"
+	if myHrp and res and res.state == "alive" and res.hrp ~= myHrp then
+		youText = string.format("YOU \u{00B7} %dm", math.floor((res.hrp.Position - myHrp.Position).Magnitude))
 	end
 
-	local trembleScale
-	if isSettled then
-		trembleScale = 0.55
+	local idx = 0
+	for _, tg in ipairs(targets) do
+		if tg.bcf and (not tg.isNpc or T.boxNpc) then
+			local c = tg.bcf.Position
+			local halfH = math.clamp(tg.bsz.Y, 2, 7) / 2
+			local r = math.clamp(math.min(tg.bsz.X, tg.bsz.Z), 1.2, 2.4) / 2
+			local pT = M.project(c + Vector3.new(0, halfH, 0), camCF, fovTan, aspect, size)
+			local pB = M.project(c - Vector3.new(0, halfH, 0), camCF, fovTan, aspect, size)
+			local pL = M.project(c - camCF.RightVector * r, camCF, fovTan, aspect, size)
+			local pR = M.project(c + camCF.RightVector * r, camCF, fovTan, aspect, size)
+			if pT and pB and pL and pR then
+				local bw = math.max(math.abs(pR.X - pL.X) + 2, 2)
+				local bh = math.max(math.abs(pB.Y - pT.Y) + 2, 4)
+				local minX, minY = (pL.X + pR.X) / 2 - bw / 2, (pT.Y + pB.Y) / 2 - bh / 2
+				if minX + bw >= 0 and minY + bh >= 0 and minX <= size.X and minY <= size.Y and bh < size.Y * 4 then
+					idx = idx + 1
+					local b = boxPool[idx] or M.newWinBox()
+					local selected = tg.model == selModel
+					local col = tg.isMe and BLUE or M.accent()
+					b.frame.Position = UDim2.fromOffset(minX, minY)
+					b.frame.Size = UDim2.fromOffset(bw, bh)
+					b.frame.BackgroundColor3 = col
+					b.stroke.Color = col
+					b.stroke.Thickness = selected and 1.75 or 1
+					b.stroke.Transparency = selected and (0.1 + 0.2 * (0.5 + 0.5 * math.sin(now * 5))) or 0.5
+					b.tag.TextColor3 = col
+					b.tag.Visible = T.names
+					if tg.isMe then
+						b.tag.Text = youText
+					else
+						local d = myHrp and math.floor((tg.hrp.Position - myHrp.Position).Magnitude)
+						b.tag.Text = (d and (selected or d > 100)) and string.format("%s \u{00B7} %dm", tg.name, d) or tg.name
+					end
+					b.frame.Visible = true
+				end
+			end
+		end
+	end
+	M.hideWinBoxes(idx + 1)
+	if myHrp then
+		M.updateArrow(myHrp, camCF, fovTan, aspect, size, youText)
 	else
-		local distNorm = math.clamp(screenDist / BUBBLE_R, 0, 1)
-		trembleScale = 0.3 + distNorm * 0.7
+		U.arrow.Visible, U.youDist.Visible = false, false
 	end
-	dx = dx + tremX * trembleScale
-	dy = dy + tremY * trembleScale
+end
 
-	local speedScale = settleMultiplier / math.max(RAMP_IN, 0.001)
-	local adjMinSpX  = minSpX * (0.4 + speedScale * 0.6)
-	local adjMinSpY  = minSpY * (0.4 + speedScale * 0.6)
-
-	if math.abs(dx) < adjMinSpX and math.abs(diffX) > 0.5 then
-		dx = math.sign(diffX) * adjMinSpX
+function M.updateCamera(dt, now, res)
+	if res and res.state == "alive" then
+		local goal = M.smoothCF(res.model, res.hrp).Position + Vector3.new(0, CFG.CAM_HEIGHT, 0)
+		lastGoal = goal
+		if not focus or (focus - goal).Magnitude > CFG.SNAP_DIST then focus = goal end
+		focus = Vector3.new(goal.X, focus.Y + (goal.Y - focus.Y) * damp(25, dt), goal.Z)
 	end
-	if math.abs(dy) < adjMinSpY and math.abs(diffY) > 0.5 then
-		dy = math.sign(diffY) * adjMinSpY
+	if not focus then return end
+
+	if rotL then targetYaw = targetYaw + dt * 1.6 end
+	if rotR then targetYaw = targetYaw - dt * 1.6 end
+	if T.orbit and not dragging then targetYaw = targetYaw + dt * 0.3 end
+	yaw = yaw + (targetYaw - yaw) * damp(16, dt)
+	pitch = pitch + ((T.top and 1.2 or targetPitch) - pitch) * damp(10, dt)
+
+	local myHrp = M.getMyHrp()
+	local lookMe = T.selfView and myHrp and res and res.state == "alive" and res.hrp ~= myHrp
+	local base = 0
+	if lookMe then
+		local flat = Vector3.new(myHrp.Position.X - focus.X, 0, myHrp.Position.Z - focus.Z)
+		if flat.Magnitude > 0.5 then
+			local goalBase = math.atan2(-flat.X, -flat.Z)
+			baseYaw = baseYaw or goalBase
+			baseYaw = baseYaw + ((goalBase - baseYaw + math.pi) % (2 * math.pi) - math.pi) * damp(10, dt)
+		end
+		base = baseYaw or 0
 	end
 
-	if math.abs(diffX) < 0.5 and math.abs(diffY) < 0.5 then return end
+	local ey = yaw + base
+	local dir = Vector3.new(math.sin(ey) * math.cos(pitch), math.sin(pitch), math.cos(ey) * math.cos(pitch))
+	local want = userDist * (T.top and 1.6 or 1) * (lookMe and 0.6 or 1)
+	local hit = not T.noMap and workspace:Raycast(focus, dir * want, rayParams)
+	if hit then want = math.max(1.8, (hit.Position - focus).Magnitude - 0.7) end
+	distSmooth = distSmooth + (want - distSmooth) * damp(want < distSmooth and 18 or 2.5, dt)
 
-	mousemoverel(dx, dy)
+	local camPos = focus + dir * distSmooth
+	local lookPt = focus
+	if lookMe and (myHrp.Position - camPos).Magnitude > 2 then lookPt = myHrp.Position + Vector3.new(0, 1.5, 0) end
+	local shake = T.crt and 0.008 or 0
+	U.vpCamera.CFrame = CFrame.lookAt(camPos, lookPt)
+		* CFrame.Angles(math.noise(now * 0.6, 0, 0) * shake, math.noise(0, now * 0.5, 3) * shake, 0)
+end
+
+function M.updateLabels(res)
+	local list = M.availableEntries()
+	local idx = 0
+	for i, e in ipairs(list) do if M.isSel(e) then idx = i end end
+	local camTxt = idx > 0 and string.format("CAM %02d", idx) or "CAM --"
+	U.hudCam.Text = camTxt
+	U.hudDist.Text = ""
+
+	if not res then
+		U.title.Text = "CAM --  \u{00B7}  no signal"
+		U.subLabel.Text = "Nobody available"
+		U.noSignal.Text = "NO SIGNAL"
+		U.noSignal.Visible = true
+	elseif res.state == "alive" then
+		local myHrp = M.getMyHrp()
+		local d = myHrp and math.floor((res.hrp.Position - myHrp.Position).Magnitude)
+		U.title.Text = camTxt .. "  \u{00B7}  " .. res.name
+		U.subLabel.Text = string.format("%s  \u{00B7}  %d/%d%s", res.kind, math.max(idx, 1), math.max(#list, 1),
+			d and ("  \u{00B7}  " .. d .. "m") or "")
+		U.hudDist.Text = d and (d .. " m") or ""
+		U.noSignal.Visible = false
+	else
+		local info = {
+			unloaded = {"too far, not loaded", "NOT LOADED"},
+			spawn = {"waiting for spawn...", "WAITING FOR SPAWN"},
+			dead = {"dead, waiting for respawn...", "SIGNAL LOST"},
+		}
+		U.title.Text = "CAM --  \u{00B7}  " .. res.name
+		U.subLabel.Text = res.kind .. "  \u{00B7}  " .. info[res.state][1]
+		U.noSignal.Text = info[res.state][2] .. "\n" .. res.name
+		U.noSignal.Visible = true
+	end
+	if not U.nameBox:IsFocused() then U.nameBox.Text = res and res.name or "" end
+end
+
+-- sin chip: al cerrar solo se oculta la ventana, se vuelve a abrir con la tecla M
+function M.setVisible(v)
+	visible = v
+	U.win.Visible = v
+	if v then
+		tChars, tCells = 10, 10
+		if not sel then M.autoSelect() end
+		M.updateLabels(M.resolve())
+	else
+		M.hideWinLaser()
+		M.hideWinBoxes()
+		M.destroyWorldFX()
+		M.updateListener(nil)
+	end
+end
+
+function M.applyCRT()
+	for _, o in ipairs(crtObjects) do o.Visible = T.crt end
+end
+
+function M.onToggle(key)
+	if key == "crt" then M.applyCRT() end
+	if key == "boxWin" and not T.boxWin then M.hideWinBoxes() end
+	if key == "boxWorld" and not T.boxWorld then M.clearWorldBoxes() end
+	if not T.laserWorld and not T.boxWorld then M.destroyWorldFX() end
+	if key == "selfView" then
+		baseYaw = nil
+		targetYaw = T.selfView and 0 or 0.6
+		yaw = targetYaw
+		targetPitch = T.selfView and 0.08 or CFG.DEFAULT_PITCH
+	end
+	if key == "npcs" then
+		tChars = 10
+		if not T.npcs and sel and sel.kind == "npc" then M.autoSelect() end
+		M.updateLabels(M.resolve())
+	end
+	if key == "antiLag" then M.applyProfile() end
+	if key == "noMap" or key == "terrain" then
+		U.terrainFolder.Parent = nil
+		if T.terrain and not T.noMap then U.terrainFolder.Parent = U.viewport end
+	end
+	if key == "noMap" then
+		if T.noMap then
+			U.mapFolder.Parent = nil
+		else
+			U.mapFolder.Parent = U.viewport
+		end
+	end
+	if key == "zoneMode" then M.clearWorld(false) end
+	if key == "streamFar" then tStream = 10 end
+	tCells, tLight, tChars = 10, 10, 10
+end
+
+function M.setHeight(h)
+	TweenService:Create(U.win, TweenInfo.new(0.2), {Size = UDim2.fromOffset(W, h)}):Play()
+end
+
+U.drawerBtn.MouseButton1Click:Connect(function()
+	drawerOpen = not drawerOpen
+	U.drawerBtn.Text = drawerOpen and "SETTINGS -" or "SETTINGS +"
+	U.panel.Visible = drawerOpen
+	M.setHeight(drawerOpen and H_OPEN or H_CLOSED)
+end)
+U.minBtn.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	U.body.Visible = not minimized
+	M.setHeight(minimized and 40 or (drawerOpen and H_OPEN or H_CLOSED))
+end)
+U.closeBtn.MouseButton1Click:Connect(function() M.setVisible(false) end)
+U.prevBtn.MouseButton1Click:Connect(function() M.cycleTarget(-1); M.updateLabels(M.resolve()) end)
+U.nextBtn.MouseButton1Click:Connect(function() M.cycleTarget(1); M.updateLabels(M.resolve()) end)
+U.resetBtn.MouseButton1Click:Connect(function()
+	targetYaw, targetPitch, userDist = T.selfView and 0 or 0.6, CFG.DEFAULT_PITCH, CFG.DEFAULT_DIST
+end)
+U.colorBtn.MouseButton1Click:Connect(function()
+	accentIdx = accentIdx % #PALETTE + 1
+	U.colorBtn.TextColor3 = M.accent()
+end)
+U.regenBtn.MouseButton1Click:Connect(function()
+	M.clearWorld(true)
+	flashT = 0.2
+end)
+U.zoneBtn.MouseButton1Click:Connect(function()
+	M.clearWorld(false)
+	flashT = 0.2
 end)
 
-_G.AA = { conn = conn, b = b, e = e, t = t }
+local function hold(btn, setter)
+	btn.MouseButton1Down:Connect(function() setter(true) end)
+	btn.MouseButton1Up:Connect(function() setter(false) end)
+	btn.MouseLeave:Connect(function() setter(false) end)
+end
+hold(U.rotLBtn, function(v) rotL = v end)
+hold(U.rotRBtn, function(v) rotR = v end)
+
+U.nameBox.Focused:Connect(function()
+	typing = true
+	U.nameStroke.Color = BLUE
+end)
+U.nameBox:GetPropertyChangedSignal("Text"):Connect(function()
+	if not typing or U.nameBox.Text == "" then return end
+	local found = M.findMatches(U.nameBox.Text)
+	U.nameStroke.Color = #found > 0 and GREEN or RED
+	if #found > 0 and not M.isSel(found[1]) then M.selectEntry(found[1], false) end
+end)
+U.nameBox.FocusLost:Connect(function(enter)
+	if enter and U.nameBox.Text ~= "" then
+		local found = M.findMatches(U.nameBox.Text)
+		if #found > 1 then
+			local idx = 0
+			for i, e in ipairs(found) do if M.isSel(e) then idx = i end end
+			M.selectEntry(found[idx % #found + 1], false)
+		end
+	end
+	typing = false
+	U.nameStroke.Color = LINE
+	M.updateLabels(M.resolve())
+end)
+
+local function isPress(input)
+	return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+end
+local dragInput, dragLast = nil, nil
+local winInput, dragStart, startPos = nil, nil, nil
+
+U.catcher.InputBegan:Connect(function(input)
+	if isPress(input) or input.UserInputType == Enum.UserInputType.MouseButton2 then
+		dragging, dragInput, dragLast = true, input, input.Position
+	end
+end)
+U.header.InputBegan:Connect(function(input)
+	if isPress(input) then
+		winInput, dragStart, startPos = input, input.Position, U.win.Position
+	end
+end)
+UIS.InputChanged:Connect(function(input)
+	local mouse = input.UserInputType == Enum.UserInputType.MouseMovement
+	if dragging and (input == dragInput or mouse) then
+		local d = input.Position - dragLast
+		dragLast = input.Position
+		targetYaw = targetYaw - d.X * 0.008
+		if not T.top then targetPitch = math.clamp(targetPitch + d.Y * 0.006, -0.25, 1.35) end
+	end
+	if winInput and (input == winInput or mouse) then
+		local d = input.Position - dragStart
+		U.win.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+	end
+end)
+UIS.InputEnded:Connect(function(input)
+	if input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.MouseButton2 then
+		dragging = false
+	end
+	if input == winInput or input.UserInputType == Enum.UserInputType.MouseButton1 then winInput = nil end
+end)
+U.catcher.MouseWheelForward:Connect(function() userDist = math.clamp(userDist - 1.5, CFG.MIN_DIST, CFG.MAX_DIST) end)
+U.catcher.MouseWheelBackward:Connect(function() userDist = math.clamp(userDist + 1.5, CFG.MIN_DIST, CFG.MAX_DIST) end)
+
+UIS.InputBegan:Connect(function(input, gpe)
+	if not gpe and input.KeyCode == CFG.TOGGLE_KEY then M.setVisible(not visible) end
+end)
+Players.PlayerRemoving:Connect(function(p)
+	if sel and sel.kind == "player" and sel.player == p then sel, focus = nil, nil end
+end)
+
+local streamBusy = false
+function M.requestStream(pos)
+	if streamBusy then return end
+	streamBusy = true
+	task.spawn(function()
+		pcall(function() player:RequestStreamAroundAsync(pos, CFG.STREAM_TIMEOUT) end)
+		streamBusy = false
+	end)
+end
+
+function M.step(dt)
+	local now = os.clock()
+
+	-- medidor de rendimiento: baja la carga automaticamente si los FPS caen de ~55
+	avgDt = avgDt + (math.min(dt, 0.25) - avgDt) * 0.06
+	perf = math.clamp((1 / 55) / avgDt, 0.25, 1)
+
+	tSel, tChars, tDyn, tLight = tSel + dt, tChars + dt, tDyn + dt, tLight + dt
+	tStream, tCells, tClock, tNoise, tRec = tStream + dt, tCells + dt, tClock + dt, tNoise + dt, tRec + dt
+
+	if not sel then
+		M.autoSelect()
+	elseif tSel > 0.4 and selAuto and sel.kind == "player" and sel.player == player then
+		local other = M.bestOther()
+		if other then M.selectEntry(other, true, true) end
+	end
+
+	local res = M.resolve()
+	local myHrp = M.getMyHrp()
+
+	if T.autoSkip and res and res.state ~= "alive" then
+		lostTimer = lostTimer + dt
+		if lostTimer > 1.5 then
+			lostTimer = 0
+			local other = M.bestOther()
+			if other then M.selectEntry(other, true); res = M.resolve() end
+		end
+	else
+		lostTimer = 0
+	end
+
+	if tSel > 0.4 then
+		tSel = 0
+		M.updateLabels(res)
+	end
+
+	local center = (res and res.state == "alive" and res.hrp.Position) or focus or lastGoal or (myHrp and myHrp.Position)
+	local targets = M.collectTargets(center, now)
+	M.updateWorldLaser(res, myHrp, now)
+	M.updateWorldBoxes(targets)
+	M.updateListener(res)
+	if minimized then return end
+
+	if center then
+		renderCenter = center
+		if tChars > 0.1 + (1 - perf) * 0.15 then
+			tChars = 0
+			M.refreshChars(center)
+		end
+		if T.streamFar and workspace.StreamingEnabled and tStream > CFG.STREAM_INTERVAL then
+			tStream = 0
+			if not myHrp or (center - myHrp.Position).Magnitude > CFG.STREAM_MIN_DIST then M.requestStream(center) end
+		end
+		if T.zoneMode and not T.noMap and (not quickCenter or (center - quickCenter).Magnitude > CFG.ZONE_QUICK_MOVE) then
+			M.quickZone(center)
+		end
+		if not T.noMap and (not loadedCenter or (T.zoneMode and not scanning and (center - loadedCenter).Magnitude > CFG.ZONE_MOVE)) then
+			M.startLoad(center)
+		end
+		if not T.noMap and tCells > 0.3 then
+			tCells = 0
+			for _, cell in pairs(cells) do M.showCell(cell, center) end
+		end
+		if not T.noMap then M.processMap(dt, center) end
+		if T.terrain and not T.noMap then M.updateTerrain(center) end
+	end
+
+	M.poseChars(dt, res and res.model)
+	if tDyn > (T.antiLag and 0.15 or 0.05) * (perf < 0.8 and 1.6 or 1) then
+		tDyn = 0
+		for real, c in pairs(dynamicParts) do
+			if real.Parent and c.Parent and c.Parent.Parent and c.CFrame ~= real.CFrame then c.CFrame = real.CFrame end
+		end
+	end
+	M.updateCamera(math.min(dt, 0.1), now, res)
+	M.updateWinLaser(res, myHrp, now)
+	M.updateWinBoxes(targets, res, myHrp, now)
+
+	if tLight > 1 then
+		tLight = 0
+		M.updateLighting(center)
+	end
+
+	flashT = math.max(flashT - dt, 0)
+	U.flash.BackgroundTransparency = 1 - math.clamp(flashT / 0.2, 0, 1) * 0.35
+
+	if T.crt then
+		if tNoise > (T.antiLag and 0.15 or 0.07) * (perf < 0.8 and 2 or 1) then
+			tNoise = 0
+			U.staticImg.Position = UDim2.fromScale(-math.random() * 0.25, -math.random() * 0.25)
+		end
+		U.rollBar.Position = UDim2.fromScale(0, (now * 0.12) % 1.4 - 0.2)
+	end
+
+	if tRec > 0.6 then
+		tRec = 0
+		local on = U.recDot.BackgroundTransparency == 0
+		U.recDot.BackgroundTransparency = on and 0.75 or 0
+		U.hudRec.TextTransparency = on and 0.7 or 0
+	end
+
+	U.loadBar.Visible = not T.noMap and #queue > 0 and loadTotal > 0
+	if U.loadBar.Visible then
+		U.loadFill.Size = UDim2.fromScale(math.clamp(1 - #queue / loadTotal, 0, 1), 1)
+		U.loadFill.BackgroundColor3 = M.accent()
+	end
+
+	if tClock > 0.25 then
+		tClock = 0
+		U.hudTime.Text = os.date("%H:%M:%S")
+		if T.noMap then
+			U.hudLoad.Text = "NO MAP"
+		elseif worldCount >= CFG.MAX_PARTS then
+			U.hudLoad.Text = "MAP FULL"
+		elseif scanning then
+			U.hudLoad.Text = "SCANNING MAP..."
+		elseif #queue > 0 and loadTotal > 0 then
+			U.hudLoad.Text = string.format("LOADING MAP \u{00B7} %d%%", math.floor(math.clamp(1 - #queue / loadTotal, 0, 1) * 100))
+		else
+			local tags = {}
+			if T.zoneMode then tags[#tags + 1] = "ZONE " .. CFG.ZONE_RADIUS end
+			if T.antiLag then tags[#tags + 1] = "ANTI LAG" end
+			U.hudLoad.Text = table.concat(tags, " \u{00B7} ")
+		end
+	end
+end
+
+RunService:BindToRenderStep("FNAFCameraWindow", Enum.RenderPriority.Last.Value, function(dt)
+	if visible then M.step(dt) end
+end)
+
+M.applyCRT()
+M.updateLighting()
+M.autoSelect()
+M.updateLabels(M.resolve())
