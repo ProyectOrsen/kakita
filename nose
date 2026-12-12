@@ -18,13 +18,16 @@ local CFG = {
 	MAX_PARTS = 400000,
 	LOAD_BUDGET = 0.03, IDLE_BUDGET = 0.004, ZONE_BUDGET = 0.01, ZONE_FIRST_BUDGET = 0.018, ZONE_QUICK_MOVE = 25, ZONE_MARGIN = 100, SCAN_BUDGET = 0.006,
 	BATCH_TIME = 0.4,
-	ZONE_RADIUS = 120, ZONE_MOVE = 80, ZONE_KEEP = 2.5,
+	ZONE_RADIUS = 125, ZONE_MOVE = 80, ZONE_KEEP = 2.5,
 	MAX_NPCS = 40, NPC_RANGE = 600, AL_MAX_NPCS = 12, AL_NPC_RANGE = 250, 
 	STREAM_INTERVAL = 2.5, STREAM_TIMEOUT = 5, STREAM_MIN_DIST = 120,
 	CAM_HEIGHT = 1.6, DEFAULT_PITCH = 0.12, SNAP_DIST = 350,
 	DEFAULT_DIST = 11, MIN_DIST = 4, MAX_DIST = 45, FOV = 62,
 	WINDOW_W = 420,
 }
+
+-- pasos del slider de radio de zona (ZONE ONLY)
+local ZONE_STEPS = {50, 125, 170, 300}
 
 local function make(class, props, parent)
 	local o = Instance.new(class)
@@ -78,7 +81,7 @@ function M.applyProfile()
 end
 M.applyProfile()
 
-U.gui = make("ScreenGui", {Name = "FNAFCameraWindowV15", ResetOnSpawn = false, IgnoreGuiInset = true,
+U.gui = make("ScreenGui", {Name = "FNAFCameraWindowV16", ResetOnSpawn = false, IgnoreGuiInset = true,
 	DisplayOrder = 40, ZIndexBehavior = Enum.ZIndexBehavior.Sibling}, player:WaitForChild("PlayerGui"))
 U.switchSound = make("Sound", {SoundId = CFG.SWITCH_SOUND_ID, Volume = 0.6}, U.gui)
 
@@ -223,15 +226,19 @@ U.subLabel = make("TextLabel", {Size = UDim2.new(1, -186, 0, 14), Position = UDi
 
 U.panel = make("ScrollingFrame", {Size = UDim2.new(1, -16, 0, PANEL_H), Position = UDim2.fromOffset(8, SCREEN_H + 54),
 	BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4, Visible = false,
-	CanvasSize = UDim2.fromOffset(0, 11 * 36 + 36)}, U.body)
+	CanvasSize = UDim2.fromOffset(0, 12 * 36 + 42)}, U.body)
 
 local COL_W = (W - 16 - 6 - 8) / 2
-local toggleCount = 0
+local colIdx, rowIdx = 0, 0
+M.toggleLabels = {}
+
 function M.makeToggle(label, key)
-	local col, row = toggleCount % 2, math.floor(toggleCount / 2)
-	toggleCount = toggleCount + 1
+	local col, row = colIdx, rowIdx
+	colIdx = colIdx + 1
+	if colIdx == 2 then colIdx, rowIdx = 0, rowIdx + 1 end
+
 	local btn = M.button("", U.panel, {Size = UDim2.fromOffset(COL_W, 30), Position = UDim2.fromOffset(col * (COL_W + 6), row * 36)})
-	make("TextLabel", {Size = UDim2.new(1, -54, 1, 0), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1,
+	M.toggleLabels[key] = make("TextLabel", {Size = UDim2.new(1, -54, 1, 0), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1,
 		Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = TEXT, TextXAlignment = XL, Text = label}, btn)
 	local track = make("Frame", {Size = UDim2.fromOffset(34, 18), Position = UDim2.new(1, -42, 0.5, -9),
 		BackgroundColor3 = LINE, BorderSizePixel = 0}, btn)
@@ -251,6 +258,98 @@ function M.makeToggle(label, key)
 	render()
 end
 
+-- SLIDER de radio de zona: 4 pasos fijos (ZONE_STEPS), fila completa debajo del toggle ZONE ONLY.
+-- Mientras arrastras solo se mueve la perilla; el radio se aplica (y la zona se recarga) al soltar.
+function M.makeZoneSlider()
+	if colIdx ~= 0 then colIdx, rowIdx = 0, rowIdx + 1 end
+	local row = rowIdx
+	rowIdx = rowIdx + 1
+
+	local fullW = W - 16 - 8
+	local f = make("Frame", {Size = UDim2.fromOffset(fullW, 34), Position = UDim2.fromOffset(0, row * 36),
+		BackgroundColor3 = PANEL, BorderSizePixel = 0}, U.panel)
+	corner(f, 8)
+	make("TextLabel", {Size = UDim2.fromOffset(62, 22), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1,
+		Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = TEXT, TextXAlignment = XL, Text = "RADIUS"}, f)
+
+	local n = #ZONE_STEPS
+	local x0, x1 = 84, fullW - 30
+	local function stopX(i) return x0 + (x1 - x0) * (i - 1) / (n - 1) end
+
+	local track = make("Frame", {Size = UDim2.fromOffset(x1 - x0, 4), Position = UDim2.fromOffset(x0, 9),
+		BackgroundColor3 = LINE, BorderSizePixel = 0}, f)
+	corner(track, 2)
+	local fill = make("Frame", {Size = UDim2.fromScale(0, 1), BackgroundColor3 = GREEN, BorderSizePixel = 0}, track)
+	corner(fill, 2)
+
+	local dots, labels = {}, {}
+	for i, v in ipairs(ZONE_STEPS) do
+		dots[i] = make("Frame", {Size = UDim2.fromOffset(8, 8), AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromOffset(stopX(i), 11), BackgroundColor3 = LINE, BorderSizePixel = 0, ZIndex = 2}, f)
+		corner(dots[i], 4)
+		labels[i] = make("TextLabel", {Size = UDim2.fromOffset(44, 12), AnchorPoint = Vector2.new(0.5, 0),
+			Position = UDim2.fromOffset(stopX(i), 20), BackgroundTransparency = 1, Font = Enum.Font.GothamBold,
+			TextSize = 10, TextColor3 = DIM, Text = tostring(v)}, f)
+	end
+	local knob = make("Frame", {Size = UDim2.fromOffset(14, 14), AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromOffset(stopX(1), 11), BackgroundColor3 = TEXT, BorderSizePixel = 0, ZIndex = 3}, f)
+	corner(knob, 7)
+	local hit = make("TextButton", {Size = UDim2.fromOffset(x1 - x0 + 28, 32), Position = UDim2.fromOffset(x0 - 14, 0),
+		BackgroundTransparency = 1, Text = "", ZIndex = 4, AutoButtonColor = false}, f)
+
+	-- paso inicial = el mas cercano al radio actual
+	local appliedIdx, shownIdx = 1, 1
+	for i, v in ipairs(ZONE_STEPS) do
+		if math.abs(v - CFG.ZONE_RADIUS) < math.abs(ZONE_STEPS[appliedIdx] - CFG.ZONE_RADIUS) then appliedIdx = i end
+	end
+	shownIdx = appliedIdx
+	CFG.ZONE_RADIUS = ZONE_STEPS[appliedIdx]
+
+	local function show(i, instant)
+		shownIdx = i
+		local info = TweenInfo.new(instant and 0 or 0.1, Enum.EasingStyle.Quad)
+		TweenService:Create(knob, info, {Position = UDim2.fromOffset(stopX(i), 11)}):Play()
+		TweenService:Create(fill, info, {Size = UDim2.fromScale((i - 1) / (n - 1), 1)}):Play()
+		for k = 1, n do
+			dots[k].BackgroundColor3 = k <= i and GREEN or LINE
+			labels[k].TextColor3 = k == i and TEXT or DIM
+		end
+	end
+	show(appliedIdx, true)
+
+	local function idxFromX(px)
+		local rel = (px - f.AbsolutePosition.X - x0) / (x1 - x0)
+		return math.clamp(math.floor(rel * (n - 1) + 0.5) + 1, 1, n)
+	end
+
+	local function apply()
+		if shownIdx == appliedIdx then return end
+		appliedIdx = shownIdx
+		CFG.ZONE_RADIUS = ZONE_STEPS[appliedIdx]
+		M.updateZoneLabels()
+		M.clearWorld(false) -- recarga la zona con el radio nuevo (igual que el boton ZONE)
+	end
+
+	local sliding, slideInput = false, nil
+	hit.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			sliding, slideInput = true, input
+			show(idxFromX(input.Position.X))
+		end
+	end)
+	UIS.InputChanged:Connect(function(input)
+		if sliding and (input == slideInput or input.UserInputType == Enum.UserInputType.MouseMovement) then
+			show(idxFromX(input.Position.X))
+		end
+	end)
+	UIS.InputEnded:Connect(function(input)
+		if sliding and (input == slideInput or input.UserInputType == Enum.UserInputType.MouseButton1) then
+			sliding, slideInput = false, nil
+			apply()
+		end
+	end)
+end
+
 for _, t in ipairs({
 	{"LASER \u{00B7} WINDOW", "laserWin"}, {"LASER \u{00B7} WORLD", "laserWorld"},
 	{"BOX \u{00B7} WINDOW", "boxWin"}, {"BOX \u{00B7} WORLD", "boxWorld"},
@@ -261,16 +360,25 @@ for _, t in ipairs({
 	{"FAR MAP", "farMap"}, {"STREAM FAR", "streamFar"},
 	{"FULL BRIGHT", "fullBright"}, {"SWITCH FLASH", "switchFx"},
 	{"ANTI LAG", "antiLag"}, {"ZONE ONLY \u{00B7} " .. CFG.ZONE_RADIUS, "zoneMode"},
+	{"__ZONE_SLIDER"},
 	{"GAME LIGHTS", "lights"}, {"AUDIO", "listen"},
 	{"NO MAP", "noMap"}, {"TERRAIN", "terrain"},
 }) do
-	M.makeToggle(t[1], t[2])
+	if t[1] == "__ZONE_SLIDER" then
+		M.makeZoneSlider()
+	else
+		M.makeToggle(t[1], t[2])
+	end
 end
+
+local PANEL_ROWS = rowIdx + (colIdx > 0 and 1 or 0)
+local PB_Y = PANEL_ROWS * 36 + 2
+U.panel.CanvasSize = UDim2.fromOffset(0, PB_Y + 32 + 10)
 
 local PB_W = math.floor((W - 16 - 8 - 5 * 6) / 6)
 function M.panelButton(text, idx)
 	return M.button(text, U.panel, {Size = UDim2.fromOffset(PB_W, 32),
-		Position = UDim2.fromOffset((idx - 1) * (PB_W + 6), 11 * 36 + 2), TextSize = 10})
+		Position = UDim2.fromOffset((idx - 1) * (PB_W + 6), PB_Y), TextSize = 10})
 end
 U.rotLBtn = M.panelButton("< ROT", 1)
 U.rotRBtn = M.panelButton("ROT >", 2)
@@ -281,6 +389,13 @@ U.zoneBtn = M.panelButton("ZONE " .. CFG.ZONE_RADIUS, 6)
 
 U.colorBtn.TextColor3 = M.accent()
 U.zoneBtn.TextColor3 = GREEN
+
+-- actualiza los textos que muestran el radio (toggle, boton ZONE)
+function M.updateZoneLabels()
+	M.toggleLabels.zoneMode.Text = "ZONE ONLY \u{00B7} " .. CFG.ZONE_RADIUS
+	U.zoneBtn.Text = "ZONE " .. CFG.ZONE_RADIUS
+end
+M.updateZoneLabels()
 
 local visible, minimized, drawerOpen = true, false, false
 local sel, selAuto, lostTimer, flashT = nil, true, 0, 0
