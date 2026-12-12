@@ -11,26 +11,22 @@ local CFG = {
 	TOGGLE_KEY = Enum.KeyCode.M,
 	STATIC_IMAGE_ID = "rbxassetid://8954366519",
 	SWITCH_SOUND_ID = "rbxassetid://7811669782",
-	SCAN_RANGE = 600, 
+	SCAN_RANGE = 600,
 	CELL = 128, BIG_SIZE = 20, HUGE_SIZE = 300,
 	DETAIL_DIST = math.huge, VIEW_DIST = math.huge,
 	AL_DETAIL_DIST = 300, AL_VIEW_DIST = 2000,
+	AL_MESH_MIN = 5, AL_TINY = 1,
+	STAIR_MIN = 4,
 	MAX_PARTS = 400000,
 	LOAD_BUDGET = 0.03, IDLE_BUDGET = 0.004, ZONE_BUDGET = 0.01, ZONE_FIRST_BUDGET = 0.018, ZONE_QUICK_MOVE = 25, ZONE_MARGIN = 100, SCAN_BUDGET = 0.006,
 	BATCH_TIME = 0.4,
-	ZONE_RADIUS = 125, ZONE_MOVE = 80, ZONE_KEEP = 2.5,
+	ZONE_RADIUS = 120, ZONE_MOVE = 80, ZONE_KEEP = 2.5,
 	MAX_NPCS = 40, NPC_RANGE = 600, AL_MAX_NPCS = 12, AL_NPC_RANGE = 250,
-	AL_MIN_SIZE = 2, AL_FAR_MIN_SIZE = 8, AL_MESH_BOX_SIZE = 20, -- ANTI LAG: partes mas chicas que esto se quitan / meshes chicos pasan a cajas
-	AL_HEAVY_FPS = 15, AL_NPC_FPS = 20, -- ANTI LAG: mapa/terreno/etc a 15 fps, NPCs a 20 fps (jugadores y camara siguen a pleno fps)
 	STREAM_INTERVAL = 2.5, STREAM_TIMEOUT = 5, STREAM_MIN_DIST = 120,
 	CAM_HEIGHT = 1.6, DEFAULT_PITCH = 0.12, SNAP_DIST = 350,
 	DEFAULT_DIST = 11, MIN_DIST = 4, MAX_DIST = 45, FOV = 62,
 	WINDOW_W = 420,
-	EXPAND_W = 700, EXPAND_SCREEN_H = 400, -- tamano de la ventana de imagen al agrandarla (boton de la esquina)
 }
-
--- pasos del slider de radio de zona (ZONE ONLY)
-local ZONE_STEPS = {15, 25, 50, 125, 170, 300}
 
 local function make(class, props, parent)
 	local o = Instance.new(class)
@@ -69,8 +65,8 @@ local T = {
 	zoneMode = true, lights = true, listen = false, noMap = false, terrain = true,
 }
 
--- rendimiento adaptativo: 1 = fluido, baja si el juego empieza a lagear
 local perf, avgDt = 1, 1 / 60
+local poseFrame = 0
 
 local P = {}
 function M.applyProfile()
@@ -154,9 +150,6 @@ for i = 0, 59 do
 end
 U.rollBar = crt(make("Frame", {Size = UDim2.new(1, 0, 0.14, 0), Position = UDim2.fromScale(0, -0.2),
 	BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.985, BorderSizePixel = 0, ZIndex = 4}, U.screen))
--- la barra que baja la mueve el motor con un tween en bucle (no se toca en cada frame)
-U.rollTween = TweenService:Create(U.rollBar, TweenInfo.new(8, Enum.EasingStyle.Linear, Enum.EasingDirection.Out, -1),
-	{Position = UDim2.fromScale(0, 1.2)})
 
 local function edge(pos, size, rot)
 	local f = crt(make("Frame", {Position = pos, Size = size, BackgroundColor3 = Color3.new(0, 0, 0),
@@ -201,40 +194,8 @@ local XL, XR, XC = Enum.TextXAlignment.Left, Enum.TextXAlignment.Right, Enum.Tex
 U.hudRec = hud(UDim2.fromOffset(70, 20), UDim2.fromOffset(12, 8), XL, "\u{25CF} REC", RED)
 U.hudCam = hud(UDim2.fromOffset(120, 20), UDim2.new(1, -132, 0, 8), XR, "CAM --", TEXT)
 U.hudTime = hud(UDim2.fromOffset(160, 20), UDim2.new(0, 12, 1, -26), XL, "00:00:00", TEXT)
-U.hudDist = hud(UDim2.fromOffset(140, 20), UDim2.new(1, -184, 1, -26), XR, "", DIM)
+U.hudDist = hud(UDim2.fromOffset(140, 20), UDim2.new(1, -152, 1, -26), XR, "", DIM)
 U.hudLoad = hud(UDim2.fromOffset(180, 20), UDim2.new(0.5, -90, 0, 8), XC, "", DIM)
-
--- BOTON AGRANDAR: esquina inferior derecha de la imagen. Icono dibujado con frames
--- (esquinas hacia afuera = agrandar, hacia adentro = achicar).
-U.expandBtn = M.button("", U.screen, {Size = UDim2.fromOffset(26, 26), Position = UDim2.new(1, -32, 1, -32), ZIndex = 25})
-U.expandBtn.BackgroundTransparency = 0.35
-function M.drawExpandIcon(isExpanded)
-	for _, ch in ipairs(U.expandBtn:GetChildren()) do
-		if ch:IsA("Frame") then ch:Destroy() end
-	end
-	local S, L, TH = 14, 5, 2
-	local ox, oy = (26 - S) / 2, (26 - S) / 2
-	for _, q in ipairs({{0, 0}, {1, 0}, {0, 1}, {1, 1}}) do
-		local cx, cy, ax, ay
-		if isExpanded then
-			-- esquinas hacia adentro (achicar)
-			cx, cy = q[1] == 0 and L or S - L, q[2] == 0 and L or S - L
-			ax, ay = q[1] == 0 and -1 or 1, q[2] == 0 and -1 or 1
-		else
-			-- esquinas hacia afuera (agrandar)
-			cx, cy = q[1] * S, q[2] * S
-			ax, ay = q[1] == 0 and 1 or -1, q[2] == 0 and 1 or -1
-		end
-		local function bar(x0, y0, x1, y1)
-			make("Frame", {Position = UDim2.fromOffset(ox + math.min(x0, x1), oy + math.min(y0, y1)),
-				Size = UDim2.fromOffset(math.abs(x1 - x0), math.abs(y1 - y0)), BackgroundColor3 = TEXT,
-				BorderSizePixel = 0, ZIndex = 26}, U.expandBtn)
-		end
-		bar(cx, cy, cx + ax * L, cy + ay * TH) -- brazo horizontal
-		bar(cx, cy, cx + ax * TH, cy + ay * L) -- brazo vertical
-	end
-end
-M.drawExpandIcon(false)
 
 U.loadBar = make("Frame", {Size = UDim2.new(1, 0, 0, 3), Position = UDim2.new(0, 0, 1, -3),
 	BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.4, BorderSizePixel = 0, ZIndex = 10,
@@ -245,7 +206,7 @@ U.loadFill = make("Frame", {Size = UDim2.fromScale(0, 1), BackgroundColor3 = M.a
 U.catcher = make("TextButton", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "",
 	ZIndex = 20, AutoButtonColor = false}, U.screen)
 
-U.footer = make("Frame", {Size = UDim2.fromOffset(W - 16, 38), Position = UDim2.fromOffset(8, SCREEN_H + 8),
+U.footer = make("Frame", {Size = UDim2.new(1, -16, 0, 38), Position = UDim2.fromOffset(8, SCREEN_H + 8),
 	BackgroundTransparency = 1}, U.body)
 U.prevBtn = M.button("<", U.footer, {Size = UDim2.fromOffset(34, 38)})
 U.nextBtn = M.button(">", U.footer, {Size = UDim2.fromOffset(34, 38), Position = UDim2.fromOffset(38, 0)})
@@ -261,21 +222,17 @@ U.subLabel = make("TextLabel", {Size = UDim2.new(1, -186, 0, 14), Position = UDi
 	BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = DIM,
 	TextXAlignment = XL, Text = ""}, U.footer)
 
-U.panel = make("ScrollingFrame", {Size = UDim2.fromOffset(W - 16, PANEL_H), Position = UDim2.fromOffset(8, SCREEN_H + 54),
+U.panel = make("ScrollingFrame", {Size = UDim2.new(1, -16, 0, PANEL_H), Position = UDim2.fromOffset(8, SCREEN_H + 54),
 	BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4, Visible = false,
-	CanvasSize = UDim2.fromOffset(0, 12 * 36 + 42)}, U.body)
+	CanvasSize = UDim2.fromOffset(0, 11 * 36 + 36)}, U.body)
 
 local COL_W = (W - 16 - 6 - 8) / 2
-local colIdx, rowIdx = 0, 0
-M.toggleLabels = {}
-
+local toggleCount = 0
 function M.makeToggle(label, key)
-	local col, row = colIdx, rowIdx
-	colIdx = colIdx + 1
-	if colIdx == 2 then colIdx, rowIdx = 0, rowIdx + 1 end
-
+	local col, row = toggleCount % 2, math.floor(toggleCount / 2)
+	toggleCount = toggleCount + 1
 	local btn = M.button("", U.panel, {Size = UDim2.fromOffset(COL_W, 30), Position = UDim2.fromOffset(col * (COL_W + 6), row * 36)})
-	M.toggleLabels[key] = make("TextLabel", {Size = UDim2.new(1, -54, 1, 0), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1,
+	make("TextLabel", {Size = UDim2.new(1, -54, 1, 0), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1,
 		Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = TEXT, TextXAlignment = XL, Text = label}, btn)
 	local track = make("Frame", {Size = UDim2.fromOffset(34, 18), Position = UDim2.new(1, -42, 0.5, -9),
 		BackgroundColor3 = LINE, BorderSizePixel = 0}, btn)
@@ -295,98 +252,6 @@ function M.makeToggle(label, key)
 	render()
 end
 
--- SLIDER de radio de zona: 4 pasos fijos (ZONE_STEPS), fila completa debajo del toggle ZONE ONLY.
--- Mientras arrastras solo se mueve la perilla; el radio se aplica (y la zona se recarga) al soltar.
-function M.makeZoneSlider()
-	if colIdx ~= 0 then colIdx, rowIdx = 0, rowIdx + 1 end
-	local row = rowIdx
-	rowIdx = rowIdx + 1
-
-	local fullW = W - 16 - 8
-	local f = make("Frame", {Size = UDim2.fromOffset(fullW, 34), Position = UDim2.fromOffset(0, row * 36),
-		BackgroundColor3 = PANEL, BorderSizePixel = 0}, U.panel)
-	corner(f, 8)
-	make("TextLabel", {Size = UDim2.fromOffset(62, 22), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1,
-		Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = TEXT, TextXAlignment = XL, Text = "RADIUS"}, f)
-
-	local n = #ZONE_STEPS
-	local x0, x1 = 84, fullW - 30
-	local function stopX(i) return x0 + (x1 - x0) * (i - 1) / (n - 1) end
-
-	local track = make("Frame", {Size = UDim2.fromOffset(x1 - x0, 4), Position = UDim2.fromOffset(x0, 9),
-		BackgroundColor3 = LINE, BorderSizePixel = 0}, f)
-	corner(track, 2)
-	local fill = make("Frame", {Size = UDim2.fromScale(0, 1), BackgroundColor3 = GREEN, BorderSizePixel = 0}, track)
-	corner(fill, 2)
-
-	local dots, labels = {}, {}
-	for i, v in ipairs(ZONE_STEPS) do
-		dots[i] = make("Frame", {Size = UDim2.fromOffset(8, 8), AnchorPoint = Vector2.new(0.5, 0.5),
-			Position = UDim2.fromOffset(stopX(i), 11), BackgroundColor3 = LINE, BorderSizePixel = 0, ZIndex = 2}, f)
-		corner(dots[i], 4)
-		labels[i] = make("TextLabel", {Size = UDim2.fromOffset(44, 12), AnchorPoint = Vector2.new(0.5, 0),
-			Position = UDim2.fromOffset(stopX(i), 20), BackgroundTransparency = 1, Font = Enum.Font.GothamBold,
-			TextSize = 10, TextColor3 = DIM, Text = tostring(v)}, f)
-	end
-	local knob = make("Frame", {Size = UDim2.fromOffset(14, 14), AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromOffset(stopX(1), 11), BackgroundColor3 = TEXT, BorderSizePixel = 0, ZIndex = 3}, f)
-	corner(knob, 7)
-	local hit = make("TextButton", {Size = UDim2.fromOffset(x1 - x0 + 28, 32), Position = UDim2.fromOffset(x0 - 14, 0),
-		BackgroundTransparency = 1, Text = "", ZIndex = 4, AutoButtonColor = false}, f)
-
-	-- paso inicial = el mas cercano al radio actual
-	local appliedIdx, shownIdx = 1, 1
-	for i, v in ipairs(ZONE_STEPS) do
-		if math.abs(v - CFG.ZONE_RADIUS) < math.abs(ZONE_STEPS[appliedIdx] - CFG.ZONE_RADIUS) then appliedIdx = i end
-	end
-	shownIdx = appliedIdx
-	CFG.ZONE_RADIUS = ZONE_STEPS[appliedIdx]
-
-	local function show(i, instant)
-		shownIdx = i
-		local info = TweenInfo.new(instant and 0 or 0.1, Enum.EasingStyle.Quad)
-		TweenService:Create(knob, info, {Position = UDim2.fromOffset(stopX(i), 11)}):Play()
-		TweenService:Create(fill, info, {Size = UDim2.fromScale((i - 1) / (n - 1), 1)}):Play()
-		for k = 1, n do
-			dots[k].BackgroundColor3 = k <= i and GREEN or LINE
-			labels[k].TextColor3 = k == i and TEXT or DIM
-		end
-	end
-	show(appliedIdx, true)
-
-	local function idxFromX(px)
-		local rel = (px - f.AbsolutePosition.X - x0) / (x1 - x0)
-		return math.clamp(math.floor(rel * (n - 1) + 0.5) + 1, 1, n)
-	end
-
-	local function apply()
-		if shownIdx == appliedIdx then return end
-		appliedIdx = shownIdx
-		CFG.ZONE_RADIUS = ZONE_STEPS[appliedIdx]
-		M.updateZoneLabels()
-		M.clearWorld(false) -- recarga la zona con el radio nuevo (igual que el boton ZONE)
-	end
-
-	local sliding, slideInput = false, nil
-	hit.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			sliding, slideInput = true, input
-			show(idxFromX(input.Position.X))
-		end
-	end)
-	UIS.InputChanged:Connect(function(input)
-		if sliding and (input == slideInput or input.UserInputType == Enum.UserInputType.MouseMovement) then
-			show(idxFromX(input.Position.X))
-		end
-	end)
-	UIS.InputEnded:Connect(function(input)
-		if sliding and (input == slideInput or input.UserInputType == Enum.UserInputType.MouseButton1) then
-			sliding, slideInput = false, nil
-			apply()
-		end
-	end)
-end
-
 for _, t in ipairs({
 	{"LASER \u{00B7} WINDOW", "laserWin"}, {"LASER \u{00B7} WORLD", "laserWorld"},
 	{"BOX \u{00B7} WINDOW", "boxWin"}, {"BOX \u{00B7} WORLD", "boxWorld"},
@@ -397,25 +262,16 @@ for _, t in ipairs({
 	{"FAR MAP", "farMap"}, {"STREAM FAR", "streamFar"},
 	{"FULL BRIGHT", "fullBright"}, {"SWITCH FLASH", "switchFx"},
 	{"ANTI LAG", "antiLag"}, {"ZONE ONLY \u{00B7} " .. CFG.ZONE_RADIUS, "zoneMode"},
-	{"__ZONE_SLIDER"},
 	{"GAME LIGHTS", "lights"}, {"AUDIO", "listen"},
 	{"NO MAP", "noMap"}, {"TERRAIN", "terrain"},
 }) do
-	if t[1] == "__ZONE_SLIDER" then
-		M.makeZoneSlider()
-	else
-		M.makeToggle(t[1], t[2])
-	end
+	M.makeToggle(t[1], t[2])
 end
-
-local PANEL_ROWS = rowIdx + (colIdx > 0 and 1 or 0)
-local PB_Y = PANEL_ROWS * 36 + 2
-U.panel.CanvasSize = UDim2.fromOffset(0, PB_Y + 32 + 10)
 
 local PB_W = math.floor((W - 16 - 8 - 5 * 6) / 6)
 function M.panelButton(text, idx)
 	return M.button(text, U.panel, {Size = UDim2.fromOffset(PB_W, 32),
-		Position = UDim2.fromOffset((idx - 1) * (PB_W + 6), PB_Y), TextSize = 10})
+		Position = UDim2.fromOffset((idx - 1) * (PB_W + 6), 11 * 36 + 2), TextSize = 10})
 end
 U.rotLBtn = M.panelButton("< ROT", 1)
 U.rotRBtn = M.panelButton("ROT >", 2)
@@ -427,15 +283,7 @@ U.zoneBtn = M.panelButton("ZONE " .. CFG.ZONE_RADIUS, 6)
 U.colorBtn.TextColor3 = M.accent()
 U.zoneBtn.TextColor3 = GREEN
 
--- actualiza los textos que muestran el radio (toggle, boton ZONE)
-function M.updateZoneLabels()
-	M.toggleLabels.zoneMode.Text = "ZONE ONLY \u{00B7} " .. CFG.ZONE_RADIUS
-	U.zoneBtn.Text = "ZONE " .. CFG.ZONE_RADIUS
-end
-M.updateZoneLabels()
-
 local visible, minimized, drawerOpen = true, false, false
-local expanded, winShift = false, 0
 local sel, selAuto, lostTimer, flashT = nil, true, 0, 0
 local focus, lastGoal, baseYaw = nil, nil, nil
 local targetYaw, targetPitch, yaw, pitch = 0.6, CFG.DEFAULT_PITCH, 0.6, CFG.DEFAULT_PITCH
@@ -458,6 +306,9 @@ local humModels, humConns = {}, {}
 local charClones, charDirty, charFailed = {}, {}, {}
 local charCache = setmetatable({}, {__mode = "k"})
 local bboxCache = setmetatable({}, {__mode = "k"})
+local simple = setmetatable({}, {__mode = "k"})
+local stairDone, stairCache = {}, setmetatable({}, {__mode = "k"})
+local wedgeDir = nil
 local listening = false
 
 local tSel, tChars, tDyn, tLight, tStream, tCells = 10, 10, 10, 10, 10, 10
@@ -761,13 +612,132 @@ function M.sig(p)
 end
 
 function M.wanted(p, center)
-	if worldParts[p] or not p.Parent then return nil end
+	if worldParts[p] or stairDone[p] or not p.Parent then return nil end
 	local d = math.max(0, (p.Position - center).Magnitude - M.maxDim(p) * 0.5)
 	if T.zoneMode and d > CFG.ZONE_RADIUS + CFG.ZONE_MARGIN then return nil end
 	if p.Transparency >= 0.98 and not p:FindFirstChildWhichIsA("Decal") then return nil end
 	if M.isCharPart(p) or p:IsDescendantOf(workspace.CurrentCamera) then return nil end
 	if localFolder and p:IsDescendantOf(localFolder) then return nil end
 	return d
+end
+
+function M.isMeshy(p)
+	return p:IsA("TriangleMeshPart") or p:FindFirstChildWhichIsA("DataModelMesh") ~= nil
+end
+
+function M.visualSize(p)
+	local s = M.maxDim(p)
+	if not p:IsA("TriangleMeshPart") then
+		local m = p:FindFirstChildWhichIsA("DataModelMesh")
+		if m then
+			local sc = m.Scale
+			local k = math.max(sc.X, sc.Y, sc.Z)
+			if m:IsA("SpecialMesh") and m.MeshType == Enum.MeshType.FileMesh then
+				s = math.max(s, k * 3)
+			else
+				s = s * math.max(k, 0.01)
+			end
+		end
+	end
+	return s
+end
+
+function M.antiDrop(p)
+	if M.isMeshy(p) then return M.visualSize(p) < CFG.AL_MESH_MIN end
+	return M.maxDim(p) < CFG.AL_TINY
+end
+
+function M.probeWedge()
+	local w = Instance.new("WedgePart")
+	w.Anchored = true
+	w.CanCollide = false
+	w.CanQuery = true
+	w.Transparency = 1
+	w.Size = Vector3.new(4, 4, 4)
+	w.Position = Vector3.new(0, 30000, 0)
+	w.Parent = workspace
+	task.wait(0.2)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Include
+	params.FilterDescendantsInstances = {w}
+	local front = workspace:Raycast(Vector3.new(0, 30010, -1.5), Vector3.new(0, -20, 0), params)
+	local back = workspace:Raycast(Vector3.new(0, 30010, 1.5), Vector3.new(0, -20, 0), params)
+	w:Destroy()
+	if front and back then
+		wedgeDir = back.Position.Y > front.Position.Y and 1 or -1
+	else
+		wedgeDir = 1
+	end
+end
+
+function M.detectRun(g)
+	table.sort(g, function(a, b) return a.Position.Y < b.Position.Y end)
+	local n = #g
+	local p1 = g[1].Position
+	local v = g[2].Position - p1
+	local hlen = math.sqrt(v.X * v.X + v.Z * v.Z)
+	if v.Y < 0.2 or v.Y > 3 or hlen < 0.2 or hlen > 8 then return nil end
+	local look = g[1].CFrame.LookVector
+	for i = 2, n do
+		local d = g[i].Position - g[i - 1].Position
+		if (d - v).Magnitude > 0.08 + 0.02 * v.Magnitude then return nil end
+		if g[i].CFrame.LookVector:Dot(look) < 0.999 then return nil end
+	end
+	local h = Vector3.new(v.X, 0, v.Z).Unit
+	local perp = Vector3.new(-h.Z, 0, h.X)
+	local cf, s = g[1].CFrame, g[1].Size
+	local function extent(axis)
+		return math.abs(axis:Dot(cf.RightVector)) * s.X + math.abs(axis:Dot(cf.UpVector)) * s.Y
+			+ math.abs(axis:Dot(cf.LookVector)) * s.Z
+	end
+	local length = (n - 1) * hlen + extent(h)
+	local width = extent(perp)
+	local height = (g[n].Position.Y - p1.Y) + extent(Vector3.yAxis)
+	local z = h * wedgeDir
+	local x = Vector3.yAxis:Cross(z)
+	return {
+		members = g, made = false,
+		cf = CFrame.fromMatrix((p1 + g[n].Position) / 2, x, Vector3.yAxis, z),
+		size = Vector3.new(width, height, length),
+		color = g[1].Color, material = g[1].Material,
+	}
+end
+
+function M.stairRun(real)
+	if not wedgeDir then return nil end
+	local parent = real.Parent
+	if not parent or parent == workspace then return nil end
+	local info = stairCache[parent]
+	if info == nil then
+		info = false
+		local kids = parent:GetChildren()
+		if #kids <= 3000 then
+			local groups = {}
+			for _, k in ipairs(kids) do
+				if k:IsA("BasePart") and not k:IsA("Terrain") and not k:IsA("TrussPart") and not M.isCharPart(k) then
+					local s = k.Size
+					local key = string.format("%.2f,%.2f,%.2f", s.X, s.Y, s.Z)
+					local g = groups[key]
+					if not g then
+						g = {}
+						groups[key] = g
+					end
+					g[#g + 1] = k
+				end
+			end
+			for _, g in pairs(groups) do
+				if #g >= CFG.STAIR_MIN then
+					local run = M.detectRun(g)
+					if run then
+						if not info then info = {} end
+						for _, m in ipairs(g) do info[m] = run end
+					end
+				end
+			end
+		end
+		stairCache[parent] = info
+	end
+	return info and info[real] or nil
 end
 
 function M.startLoad(center)
@@ -831,16 +801,48 @@ function M.quickZone(center)
 	loadTotal = loadTotal + #found
 end
 
--- ANTI LAG = bajo detalle: se quitan las partes muy chicas (mas aun las lejanas), los meshes
--- chicos pasan a ser cajas simples, se borran texturas/decals y todo pasa a SmoothPlastic.
+function M.attach(c, pos, size, real)
+	local folder
+	if size >= CFG.HUGE_SIZE then
+		folder = U.mapFolder
+	else
+		local cell = M.getCell(pos)
+		folder = size >= CFG.BIG_SIZE and cell.big or cell.small
+	end
+	if folder == U.mapFolder or folder.Parent then
+		batch[#batch + 1] = {real or false, c, folder}
+	else
+		c.Parent = folder
+	end
+end
+
+function M.makeStairs(run)
+	run.made = true
+	local w = Instance.new("WedgePart")
+	w.Size = run.size
+	w.CFrame = run.cf
+	w.Color = run.color
+	w.Material = run.material
+	w.Anchored = true
+	w.CanCollide = false
+	w.CanTouch = false
+	w.CanQuery = false
+	w.CastShadow = false
+	simple[w] = true
+	M.attach(w, run.cf.Position, M.maxDim(w), nil)
+end
+
 function M.clonePart(real, center)
 	if not M.wanted(real, center) then return end
-	local size = M.maxDim(real)
-	local al = T.antiLag
-	if al then
-		local far = (real.Position - center).Magnitude > CFG.ZONE_RADIUS * 0.5
-		if size < (far and CFG.AL_FAR_MIN_SIZE or CFG.AL_MIN_SIZE) then return end
+
+	local run = M.stairRun(real)
+	if run then
+		if not run.made then M.makeStairs(run) end
+		for _, m in ipairs(run.members) do stairDone[m] = true end
+		return
 	end
+
+	if T.antiLag and M.antiDrop(real) then return end
 
 	local sig
 	if workspace.StreamingEnabled and real.Anchored then
@@ -849,13 +851,15 @@ function M.clonePart(real, center)
 	end
 
 	local c
-	if al and real:IsA("MeshPart") and size < CFG.AL_MESH_BOX_SIZE then
-		-- mesh chico -> caja con el mismo tamano, posicion y color (mucho mas barato de dibujar)
+	if real:IsA("TrussPart") then
+		local s = real.Size
 		c = Instance.new("Part")
-		c.Size = real.Size
+		c.Size = Vector3.new(s.X * 0.6, s.Y, s.Z * 0.6)
 		c.CFrame = real.CFrame
 		c.Color = real.Color
-		c.Transparency = real.Transparency
+		c.Material = Enum.Material.SmoothPlastic
+		c.Transparency = math.max(real.Transparency, 0.5)
+		simple[c] = true
 	else
 		local wasArch = real.Archivable
 		if not wasArch then real.Archivable = true end
@@ -863,31 +867,23 @@ function M.clonePart(real, center)
 		if not wasArch then real.Archivable = false end
 		if not ok or not cl then return end
 		c = cl
+		local al = T.antiLag
 		for _, ch in ipairs(c:GetChildren()) do
 			local keep = ch:IsA("DataModelMesh") or ch:IsA("Decal") or ch:IsA("SurfaceAppearance")
-			if al then keep = ch:IsA("DataModelMesh") and size >= CFG.AL_MESH_BOX_SIZE end
+			if al and (ch:IsA("Decal") or ch:IsA("SurfaceAppearance")) then keep = false end
 			if not keep then ch:Destroy() end
 		end
+		if al and c:IsA("TriangleMeshPart") then
+			pcall(function() c.RenderFidelity = Enum.RenderFidelity.Performance end)
+		end
 	end
-	if al and c.Material ~= Enum.Material.Neon then c.Material = Enum.Material.SmoothPlastic end
 	c.Anchored = true
 	c.CanCollide = false
 	c.CanTouch = false
 	c.CanQuery = false
 	c.CastShadow = false
 
-	local folder
-	if size >= CFG.HUGE_SIZE then
-		folder = U.mapFolder
-	else
-		local cell = M.getCell(real.Position)
-		folder = size >= CFG.BIG_SIZE and cell.big or cell.small
-	end
-	if folder == U.mapFolder or folder.Parent then
-		batch[#batch + 1] = {real, c, folder}
-	else
-		c.Parent = folder
-	end
+	M.attach(c, real.Position, M.maxDim(real), real)
 
 	worldParts[real] = c
 	worldCount = worldCount + 1
@@ -901,15 +897,10 @@ end
 function M.flushBatch(force)
 	if #batch == 0 or (not force and os.clock() - batchT < (T.zoneMode and 0.08 or CFG.BATCH_TIME)) then return end
 	for _, b in ipairs(batch) do
-		if worldParts[b[1]] == b[2] then b[2].Parent = b[3] end
+		if not b[1] or worldParts[b[1]] == b[2] then b[2].Parent = b[3] end
 	end
 	batch = {}
 	batchT = os.clock()
-end
-
--- distancia a partir de la cual se borran clones de la zona (nunca menos de lo que se carga)
-function M.zoneKeep()
-	return math.max(CFG.ZONE_RADIUS * CFG.ZONE_KEEP, CFG.ZONE_RADIUS + CFG.ZONE_MARGIN + 60)
 end
 
 function M.processMap(dt, center)
@@ -930,7 +921,6 @@ function M.processMap(dt, center)
 	elseif not firstLoad then
 		budget = CFG.IDLE_BUDGET
 	end
-	-- si el juego empieza a lagear, se reparte la carga en mas frames
 	budget = budget * math.max(perf, 0.35)
 	local t0 = os.clock()
 	local zoneCenter = T.zoneMode and center or loadedCenter or center
@@ -952,13 +942,15 @@ function M.processMap(dt, center)
 		local real = partList[i]
 		local c = real and worldParts[real]
 		if c then
-			if T.zoneMode and (c.Position - center).Magnitude - M.maxDim(c) * 0.5 > M.zoneKeep() then
+			if T.zoneMode and (c.Position - center).Magnitude - M.maxDim(c) * 0.5 > CFG.ZONE_RADIUS * CFG.ZONE_KEEP then
 				M.removeWorldPart(real)
 			elseif real.Parent then
 				if real.Anchored and c.CFrame ~= real.CFrame then c.CFrame = real.CFrame end
-				if c.Transparency ~= real.Transparency then c.Transparency = real.Transparency end
+				if not simple[c] then
+					if c.Transparency ~= real.Transparency then c.Transparency = real.Transparency end
+					if c.Material ~= real.Material then c.Material = real.Material end
+				end
 				if c.Color ~= real.Color then c.Color = real.Color end
-				if not T.antiLag and c.Material ~= real.Material then c.Material = real.Material end
 			end
 		end
 	end
@@ -1056,7 +1048,6 @@ end
 
 function M.updateTerrain(center)
 	local radius = T.zoneMode and CFG.ZONE_RADIUS + 32 or (T.antiLag and 256 or 512)
-	if T.antiLag then radius = math.min(radius, 160) end
 	local yBase = math.floor(center.Y / 32) * 32
 	if os.clock() - terrainT > 0.3 then
 		terrainT = os.clock()
@@ -1082,7 +1073,6 @@ function M.updateTerrain(center)
 		end
 	end
 	local t0 = os.clock()
-	-- maximo un tile por frame cuando hay lag, para no congelar
 	local tileBudget = 0.004 * math.max(perf, 0.4)
 	while #terrainQueue > 0 and os.clock() - t0 < tileBudget do
 		local n = table.remove(terrainQueue)
@@ -1105,6 +1095,7 @@ function M.clearWorld(alsoChars)
 	cells, batch, addedBuf = {}, {}, {}
 	worldParts, dynamicParts, pendingSet, queue = {}, {}, {}, {}
 	sigSet, sigOf = {}, {}
+	stairDone, stairCache = {}, setmetatable({}, {__mode = "k"})
 	scanIdx = 1
 	worldCount, loadTotal = 0, 0
 	loadedCenter, scanning, firstLoad = nil, false, true
@@ -1187,25 +1178,17 @@ function M.buildCharClone(model)
 		model = model, isPlayer = Players:GetPlayerFromCharacter(model) ~= nil, slot = math.random(0, 1)}
 end
 
--- Jugadores y el personaje de la camara: SIEMPRE a pleno fps.
--- NPCs: con ANTI LAG a AL_NPC_FPS (o a 30 fps si el juego va lento).
 function M.poseChars(dt, selModel)
+	poseFrame = poseFrame + 1
 	local alpha = damp(30, math.min(dt, 0.1))
+	local alphaSlow = damp(30, math.min(dt * 2, 0.1))
 	for _, data in pairs(charClones) do
 		local root = data.root
 		if root and root.Parent then
-			local a, skip = alpha, false
-			if not data.isPlayer and data.model ~= selModel and (T.antiLag or perf < 0.8) then
-				data.acc = (data.acc or 0) + dt
-				local interval = T.antiLag and 1 / CFG.AL_NPC_FPS or 1 / 30
-				if data.acc < interval then
-					skip = true
-				else
-					a = damp(30, math.min(data.acc, 0.1))
-					data.acc = 0
-				end
-			end
+			local skip = perf < 0.8 and not data.isPlayer and data.model ~= selModel
+				and (poseFrame + data.slot) % 2 == 1
 			if not skip then
+				local a = (perf < 0.8 and not data.isPlayer and data.model ~= selModel) and alphaSlow or alpha
 				local real = root.CFrame
 				if (real.Position - data.smooth.Position).Magnitude > 12 then
 					data.smooth = real
@@ -1216,7 +1199,7 @@ function M.poseChars(dt, selModel)
 				for _, pr in ipairs(data.pairs) do
 					if pr[1].Parent then pr[2].CFrame = shift * pr[1].CFrame end
 				end
-				for _, bn in ipairs(data.bones) do bn[2].Transform = bn[1].Transform end
+				for _, b in ipairs(data.bones) do b[2].Transform = b[1].Transform end
 			end
 		end
 	end
@@ -1302,44 +1285,6 @@ function M.refreshChars(center)
 	rayParams.FilterDescendantsInstances = filter
 end
 
--- Las luces del juego se procesan en pedacitos (120 por frame) en vez de recorrerlas todas
--- de golpe cada segundo: antes eso daba un tiron de lag cuando el mapa tenia muchas luces.
-local lightArr, lightIdx, lightAcc, lightTint = {}, 1, Vector3.zero, Vector3.zero
-function M.stepLights(center)
-	if not T.lights or T.antiLag or not center then
-		lightTint = Vector3.zero
-		return
-	end
-	if lightIdx > #lightArr then
-		lightTint = Vector3.new(math.min(lightAcc.X, 0.35), math.min(lightAcc.Y, 0.35), math.min(lightAcc.Z, 0.35))
-		lightArr = {}
-		for light in pairs(lightSet) do lightArr[#lightArr + 1] = light end
-		lightIdx, lightAcc = 1, Vector3.zero
-		return
-	end
-	local last = math.min(lightIdx + 119, #lightArr)
-	local r, g, b = lightAcc.X, lightAcc.Y, lightAcc.Z
-	for i = lightIdx, last do
-		local light = lightArr[i]
-		local holder = light.Parent
-		if holder and light.Enabled then
-			local pos
-			if holder:IsA("BasePart") then pos = holder.Position
-			elseif holder:IsA("Attachment") then pos = holder.WorldPosition end
-			if pos then
-				local d = (pos - center).Magnitude
-				local range = math.max(light.Range * 1.5, 1)
-				if d < range then
-					local w = (1 - d / range) * math.clamp(light.Brightness, 0, 3) * 0.12
-					r, g, b = r + light.Color.R * w, g + light.Color.G * w, b + light.Color.B * w
-				end
-			end
-		end
-	end
-	lightAcc = Vector3.new(r, g, b)
-	lightIdx = last + 1
-end
-
 function M.updateLighting(center)
 	local ambient, color, bg, dir
 	if T.fullBright then
@@ -1357,7 +1302,25 @@ function M.updateLighting(center)
 	end
 
 	local r, g, b = 0, 0, 0
-	if T.lights then r, g, b = lightTint.X, lightTint.Y, lightTint.Z end
+	if T.lights and center then
+		for light in pairs(lightSet) do
+			local holder = light.Parent
+			if light.Enabled and holder then
+				local pos
+				if holder:IsA("BasePart") then pos = holder.Position
+				elseif holder:IsA("Attachment") then pos = holder.WorldPosition end
+				if pos then
+					local d = (pos - center).Magnitude
+					local range = math.max(light.Range * 1.5, 1)
+					if d < range then
+						local w = (1 - d / range) * math.clamp(light.Brightness, 0, 3) * 0.12
+						r, g, b = r + light.Color.R * w, g + light.Color.G * w, b + light.Color.B * w
+					end
+				end
+			end
+		end
+		r, g, b = math.min(r, 0.35), math.min(g, 0.35), math.min(b, 0.35)
+	end
 
 	U.viewport.LightDirection = dir
 	U.viewport.LightColor = color
@@ -1381,13 +1344,11 @@ function M.getBBox(model, hrp, now)
 	if not c or now - c.t > 0.25 then
 		local ok, bcf, bsz = pcall(model.GetBoundingBox, model)
 		if not ok then return nil end
-		-- solo se guarda la altura del centro respecto al torso (X/Z siempre quedan en el torso)
 		local goalY = hrp.CFrame:ToObjectSpace(bcf).Position.Y
 		c = {y = c and c.y or goalY, goalY = goalY, size = c and c.size or bsz, goalSize = bsz,
 			t = now, last = c and c.last or now}
 		bboxCache[model] = c
 	end
-	-- suavizado por tiempo (no por frame), el box nunca se queda atras ni se congela
 	local step = math.min(now - c.last, 0.1)
 	c.last = now
 	local a = damp(8, step)
@@ -1687,11 +1648,9 @@ function M.updateLabels(res)
 	if not U.nameBox:IsFocused() then U.nameBox.Text = res and res.name or "" end
 end
 
--- sin chip: al cerrar solo se oculta la ventana, se vuelve a abrir con la tecla M
 function M.setVisible(v)
 	visible = v
 	U.win.Visible = v
-	M.applyCRT()
 	if v then
 		tChars, tCells = 10, 10
 		if not sel then M.autoSelect() end
@@ -1706,11 +1665,6 @@ end
 
 function M.applyCRT()
 	for _, o in ipairs(crtObjects) do o.Visible = T.crt end
-	if T.crt and visible then
-		U.rollTween:Play()
-	else
-		U.rollTween:Cancel()
-	end
 end
 
 function M.onToggle(key)
@@ -1731,8 +1685,13 @@ function M.onToggle(key)
 	end
 	if key == "antiLag" then
 		M.applyProfile()
-		tChars, tCells = 10, 10
-		M.clearWorld(false) -- recarga el mapa con (o sin) el bajo detalle
+		if T.antiLag then
+			for real in pairs(worldParts) do
+				if M.antiDrop(real) then M.removeWorldPart(real) end
+			end
+		else
+			M.clearWorld(false)
+		end
 	end
 	if key == "noMap" or key == "terrain" then
 		U.terrainFolder.Parent = nil
@@ -1750,50 +1709,20 @@ function M.onToggle(key)
 	tCells, tLight, tChars = 10, 10, 10
 end
 
--- Acomoda la ventana: al agrandar solo crece la IMAGEN (y la ventana a su alrededor);
--- los botones de abajo y el panel de ajustes mantienen su tamano y quedan centrados.
-function M.layout(instant)
-	local ww, sh = W, SCREEN_H
-	if expanded then
-		local vp = workspace.CurrentCamera.ViewportSize
-		ww = math.max(W, math.min(CFG.EXPAND_W, vp.X - 40))
-		sh = math.max(SCREEN_H, math.min(CFG.EXPAND_SCREEN_H, vp.Y - 260))
-	end
-	local closedH = 40 + sh + 8 + 38 + 8
-	local h = minimized and 40 or (drawerOpen and closedH + PANEL_H + 8 or closedH)
-
-	-- la ventana crece hacia la izquierda (su borde derecho se queda donde esta)
-	local delta = (ww - W) - winShift
-	local fix = 0
-	local newAbsX = U.win.AbsolutePosition.X - delta
-	if newAbsX < 10 then fix = 10 - newAbsX end
-	winShift = ww - W
-	local pos = U.win.Position
-
-	local info = TweenInfo.new(instant and 0 or 0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-	TweenService:Create(U.win, info, {Size = UDim2.fromOffset(ww, h),
-		Position = UDim2.new(pos.X.Scale, pos.X.Offset - delta + fix, pos.Y.Scale, pos.Y.Offset)}):Play()
-	local x = math.floor((ww - W) / 2) + 8
-	TweenService:Create(U.screen, info, {Size = UDim2.new(1, -16, 0, sh)}):Play()
-	TweenService:Create(U.footer, info, {Position = UDim2.fromOffset(x, sh + 8)}):Play()
-	TweenService:Create(U.panel, info, {Position = UDim2.fromOffset(x, sh + 54)}):Play()
+function M.setHeight(h)
+	TweenService:Create(U.win, TweenInfo.new(0.2), {Size = UDim2.fromOffset(W, h)}):Play()
 end
 
 U.drawerBtn.MouseButton1Click:Connect(function()
 	drawerOpen = not drawerOpen
 	U.drawerBtn.Text = drawerOpen and "SETTINGS -" or "SETTINGS +"
 	U.panel.Visible = drawerOpen
-	M.layout()
+	M.setHeight(drawerOpen and H_OPEN or H_CLOSED)
 end)
 U.minBtn.MouseButton1Click:Connect(function()
 	minimized = not minimized
 	U.body.Visible = not minimized
-	M.layout()
-end)
-U.expandBtn.MouseButton1Click:Connect(function()
-	expanded = not expanded
-	M.drawExpandIcon(expanded)
-	M.layout()
+	M.setHeight(minimized and 40 or (drawerOpen and H_OPEN or H_CLOSED))
 end)
 U.closeBtn.MouseButton1Click:Connect(function() M.setVisible(false) end)
 U.prevBtn.MouseButton1Click:Connect(function() M.cycleTarget(-1); M.updateLabels(M.resolve()) end)
@@ -1902,28 +1831,11 @@ function M.requestStream(pos)
 	end)
 end
 
-local heavyAcc = 0
-
 function M.step(dt)
 	local now = os.clock()
 
-	-- medidor de rendimiento: baja la carga automaticamente si los FPS caen de ~55
 	avgDt = avgDt + (math.min(dt, 0.25) - avgDt) * 0.06
 	perf = math.clamp((1 / 55) / avgDt, 0.25, 1)
-
-	-- ANTI LAG: lo pesado (mapa, terreno, luces, textos, NPCs lejanos) corre a menos fps;
-	-- la camara, los jugadores y las cajas siguen fluidos
-	local heavy = true
-	if T.antiLag then
-		heavyAcc = heavyAcc + dt
-		if heavyAcc >= 1 / CFG.AL_HEAVY_FPS then
-			heavyAcc = 0
-		else
-			heavy = false
-		end
-	else
-		heavyAcc = 0
-	end
 
 	tSel, tChars, tDyn, tLight = tSel + dt, tChars + dt, tDyn + dt, tLight + dt
 	tStream, tCells, tClock, tNoise, tRec = tStream + dt, tCells + dt, tClock + dt, tNoise + dt, tRec + dt
@@ -1949,7 +1861,7 @@ function M.step(dt)
 		lostTimer = 0
 	end
 
-	if heavy and tSel > 0.4 then
+	if tSel > 0.4 then
 		tSel = 0
 		M.updateLabels(res)
 	end
@@ -1963,34 +1875,30 @@ function M.step(dt)
 
 	if center then
 		renderCenter = center
-		if heavy then
-			if tChars > 0.1 + (1 - perf) * 0.15 then
-				tChars = 0
-				M.refreshChars(center)
-			end
-			if T.streamFar and workspace.StreamingEnabled and tStream > CFG.STREAM_INTERVAL then
-				tStream = 0
-				if not myHrp or (center - myHrp.Position).Magnitude > CFG.STREAM_MIN_DIST then M.requestStream(center) end
-			end
-			if T.zoneMode and not T.noMap and (not quickCenter or (center - quickCenter).Magnitude > CFG.ZONE_QUICK_MOVE) then
-				M.quickZone(center)
-			end
-			if not T.noMap and (not loadedCenter or (T.zoneMode and not scanning and (center - loadedCenter).Magnitude > CFG.ZONE_MOVE)) then
-				M.startLoad(center)
-			end
-			if not T.noMap and tCells > 0.3 then
-				tCells = 0
-				for _, cell in pairs(cells) do M.showCell(cell, center) end
-			end
-			if not T.noMap then M.processMap(dt, center) end
-			if T.terrain and not T.noMap then M.updateTerrain(center) end
-			M.stepLights(center)
+		if tChars > 0.1 + (1 - perf) * 0.15 then
+			tChars = 0
+			M.refreshChars(center)
 		end
+		if T.streamFar and workspace.StreamingEnabled and tStream > CFG.STREAM_INTERVAL then
+			tStream = 0
+			if not myHrp or (center - myHrp.Position).Magnitude > CFG.STREAM_MIN_DIST then M.requestStream(center) end
+		end
+		if T.zoneMode and not T.noMap and (not quickCenter or (center - quickCenter).Magnitude > CFG.ZONE_QUICK_MOVE) then
+			M.quickZone(center)
+		end
+		if not T.noMap and (not loadedCenter or (T.zoneMode and not scanning and (center - loadedCenter).Magnitude > CFG.ZONE_MOVE)) then
+			M.startLoad(center)
+		end
+		if not T.noMap and tCells > 0.3 then
+			tCells = 0
+			for _, cell in pairs(cells) do M.showCell(cell, center) end
+		end
+		if not T.noMap then M.processMap(dt, center) end
+		if T.terrain and not T.noMap then M.updateTerrain(center) end
 	end
 
-	-- PRIORIDAD: personajes y camara, siempre a pleno fps
 	M.poseChars(dt, res and res.model)
-	if heavy and tDyn > (T.antiLag and 0.15 or 0.05) * (perf < 0.8 and 1.6 or 1) then
+	if tDyn > (T.antiLag and 0.15 or 0.05) * (perf < 0.8 and 1.6 or 1) then
 		tDyn = 0
 		for real, c in pairs(dynamicParts) do
 			if real.Parent and c.Parent and c.Parent.Parent and c.CFrame ~= real.CFrame then c.CFrame = real.CFrame end
@@ -2000,7 +1908,7 @@ function M.step(dt)
 	M.updateWinLaser(res, myHrp, now)
 	M.updateWinBoxes(targets, res, myHrp, now)
 
-	if heavy and tLight > 1 then
+	if tLight > 1 then
 		tLight = 0
 		M.updateLighting(center)
 	end
@@ -2008,13 +1916,12 @@ function M.step(dt)
 	flashT = math.max(flashT - dt, 0)
 	U.flash.BackgroundTransparency = 1 - math.clamp(flashT / 0.2, 0, 1) * 0.35
 
-	-- CRT: la barra que baja es un tween del motor; el ruido se mueve poco (y menos aun con ANTI LAG)
-	if T.crt and heavy then
-		local rate = (T.antiLag and 0.35 or 0.1) * (perf < 0.8 and 2 or 1)
-		if tNoise > rate then
+	if T.crt then
+		if tNoise > (T.antiLag and 0.15 or 0.07) * (perf < 0.8 and 2 or 1) then
 			tNoise = 0
 			U.staticImg.Position = UDim2.fromScale(-math.random() * 0.25, -math.random() * 0.25)
 		end
+		U.rollBar.Position = UDim2.fromScale(0, (now * 0.12) % 1.4 - 0.2)
 	end
 
 	if tRec > 0.6 then
@@ -2024,12 +1931,10 @@ function M.step(dt)
 		U.hudRec.TextTransparency = on and 0.7 or 0
 	end
 
-	if heavy then
-		U.loadBar.Visible = not T.noMap and #queue > 0 and loadTotal > 0
-		if U.loadBar.Visible then
-			U.loadFill.Size = UDim2.fromScale(math.clamp(1 - #queue / loadTotal, 0, 1), 1)
-			U.loadFill.BackgroundColor3 = M.accent()
-		end
+	U.loadBar.Visible = not T.noMap and #queue > 0 and loadTotal > 0
+	if U.loadBar.Visible then
+		U.loadFill.Size = UDim2.fromScale(math.clamp(1 - #queue / loadTotal, 0, 1), 1)
+		U.loadFill.BackgroundColor3 = M.accent()
 	end
 
 	if tClock > 0.25 then
@@ -2051,6 +1956,8 @@ function M.step(dt)
 		end
 	end
 end
+
+task.spawn(M.probeWedge)
 
 RunService:BindToRenderStep("FNAFCameraWindow", Enum.RenderPriority.Last.Value, function(dt)
 	if visible then M.step(dt) end
