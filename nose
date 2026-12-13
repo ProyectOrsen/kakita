@@ -18,9 +18,13 @@ local CFG = {
 	AL_DETAIL_DIST = 300, AL_VIEW_DIST = 2000,
 	MAX_PARTS = 400000,
 	CACHE_CAP = 40000, AL_CACHE_CAP = 15000,
-	LOAD_BUDGET = 0.03, IDLE_BUDGET = 0.004, ZONE_BUDGET = 0.016, ZONE_FIRST_BUDGET = 0.05, SCAN_BUDGET = 0.006,
+	BURST_BUDGET = 0.04, AL_BURST_BUDGET = 0.025,
+	STEADY_BUDGET = 0.003, AL_STEADY_BUDGET = 0.0015,
+	SCAN_BUDGET = 0.006,
+	ADD_DELAY = 0.5, REBUILD_COOLDOWN = 1.5,
+	DYN_CAP = 800, AL_DYN_CAP = 250,
 	BATCH_TIME = 0.4,
-	ZONE_RADIUS = 125, ZONE_MOVE = 80, ZONE_MARGIN = 100,
+	ZONE_RADIUS = 125, ZONE_MOVE = 35, ZONE_MARGIN = 100,
 	MAX_NPCS = 40, NPC_RANGE = 600, AL_MAX_NPCS = 12, AL_NPC_RANGE = 250,
 	AL_MIN_SIZE = 2, AL_FAR_MIN_SIZE = 5, AL_MESH_MIN = 5,
 	MESH_LOD_DIST = 80, AL_MESH_LOD_DIST = 45,
@@ -53,11 +57,15 @@ local M, U = {}, {}
 local L = {
 	spatial = {}, partKey = {}, loose = {}, big = {},
 	activeList = {}, activeIdx = {},
+	dynList = {}, dynIdx = {}, dynPtr = 1,
 	proxyOf = {}, meshSet = {},
+	cellDone = {}, rejected = {},
 	zoneJob = nil, burst = false,
 	viewHzIdx = CFG.VIEW_HZ_DEFAULT, viewAcc = 1,
 	res = nil, my = nil, center = nil, targets = {},
 	maintT = 0, lastTransp = 0, tLights = 0,
+	addHead = 1, filterDirty = true,
+	terrExt = nil, terrExtT = -10, terrNext = 0,
 }
 
 local BG = Color3.fromRGB(14, 16, 20)
@@ -92,15 +100,16 @@ function M.applyProfile()
 	P.view = al and CFG.AL_VIEW_DIST or CFG.VIEW_DIST
 	P.maxNpcs = al and CFG.AL_MAX_NPCS or CFG.MAX_NPCS
 	P.npcRange = al and CFG.AL_NPC_RANGE or CFG.NPC_RANGE
-	P.slice = al and 150 or 400
+	P.slice = al and 120 or 300
 	P.charMid = al and 70 or 150
 	P.charFar = al and 140 or 320
 	P.cap = al and CFG.AL_CACHE_CAP or CFG.CACHE_CAP
-	P.maint = al and 0.12 or 0.05
+	P.maint = al and 0.15 or 0.08
+	P.dynCap = al and CFG.AL_DYN_CAP or CFG.DYN_CAP
 end
 M.applyProfile()
 
-U.gui = make("ScreenGui", {Name = "FNAFCameraWindowV18", ResetOnSpawn = false, IgnoreGuiInset = true,
+U.gui = make("ScreenGui", {Name = "FNAFCameraWindowV19", ResetOnSpawn = false, IgnoreGuiInset = true,
 	DisplayOrder = 40, ZIndexBehavior = Enum.ZIndexBehavior.Sibling}, player:WaitForChild("PlayerGui"))
 U.switchSound = make("Sound", {SoundId = CFG.SWITCH_SOUND_ID, Volume = 0.6}, U.gui)
 
@@ -218,7 +227,7 @@ U.hudRec = hud(UDim2.fromOffset(70, 20), UDim2.fromOffset(12, 8), XL, "\u{25CF} 
 U.hudCam = hud(UDim2.fromOffset(120, 20), UDim2.new(1, -132, 0, 8), XR, "CAM --", TEXT)
 U.hudTime = hud(UDim2.fromOffset(160, 20), UDim2.new(0, 12, 1, -26), XL, "00:00:00", TEXT)
 U.hudDist = hud(UDim2.fromOffset(140, 20), UDim2.new(1, -184, 1, -26), XR, "", DIM)
-U.hudLoad = hud(UDim2.fromOffset(180, 20), UDim2.new(0.5, -90, 0, 8), XC, "", DIM)
+U.hudLoad = hud(UDim2.fromOffset(220, 20), UDim2.new(0.5, -110, 0, 8), XC, "", DIM)
 
 U.expandBtn = M.button("", U.screen, {Size = UDim2.fromOffset(26, 26), Position = UDim2.new(1, -32, 1, -32), ZIndex = 25})
 U.expandBtn.BackgroundTransparency = 0.35
@@ -552,6 +561,7 @@ function M.regRemove(p)
 	end
 	L.big[p] = nil
 	L.loose[p] = nil
+	L.rejected[p] = nil
 end
 
 function M.activeAdd(real)
@@ -568,6 +578,22 @@ function M.activeRemove(real)
 	L.activeIdx[last] = i
 	L.activeList[#L.activeList] = nil
 	L.activeIdx[real] = nil
+end
+
+function M.dynAdd(real)
+	if L.dynIdx[real] then return end
+	L.dynList[#L.dynList + 1] = real
+	L.dynIdx[real] = #L.dynList
+end
+
+function M.dynRemove(real)
+	local i = L.dynIdx[real]
+	if not i then return end
+	local last = L.dynList[#L.dynList]
+	L.dynList[i] = last
+	L.dynIdx[last] = i
+	L.dynList[#L.dynList] = nil
+	L.dynIdx[real] = nil
 end
 
 function M.isCharPart(p)
@@ -592,6 +618,9 @@ function M.removeWorldPart(real)
 	L.proxyOf[real] = nil
 	L.meshSet[real] = nil
 	M.activeRemove(real)
+	M.dynRemove(real)
+	local k = L.partKey[real]
+	if k then L.cellDone[k] = nil end
 	worldCount = worldCount - 1
 	if sigOf[real] then
 		sigSet[sigOf[real]] = nil
@@ -601,6 +630,7 @@ end
 
 function M.untrack(model)
 	humModels[model] = nil
+	L.filterDirty = true
 	for _, c in ipairs(humConns[model] or {}) do c:Disconnect() end
 	humConns[model] = nil
 end
@@ -609,6 +639,7 @@ function M.trackHumanoid(h)
 	local model = h.Parent
 	if not (model and model:IsA("Model")) or humModels[model] then return end
 	humModels[model] = true
+	L.filterDirty = true
 	charDirty[model] = os.clock()
 	for _, d in ipairs(model:GetDescendants()) do
 		if d:IsA("BasePart") then
@@ -647,7 +678,7 @@ end
 for _, d in ipairs(workspace:GetDescendants()) do M.track(d) end
 
 workspace.DescendantAdded:Connect(function(i)
-	if M.track(i) then addedBuf[#addedBuf + 1] = i end
+	if M.track(i) then addedBuf[#addedBuf + 1] = {i, os.clock()} end
 end)
 workspace.DescendantRemoving:Connect(function(i)
 	if i:IsA("BasePart") then
@@ -822,7 +853,7 @@ function M.showCell(cell, center)
 	if not T.farMap then detail, view = math.min(detail, 450), math.min(view, 450) end
 	if T.zoneMode then
 		view = CFG.ZONE_RADIUS + 60
-		detail = T.antiLag and math.max(40, CFG.ZONE_RADIUS * 0.6) or view
+		detail = T.antiLag and math.max(40, CFG.ZONE_RADIUS * 0.55) or math.min(view, CFG.ZONE_RADIUS * 0.9 + 20)
 	end
 	local small = d <= detail and U.mapFolder or nil
 	local big = d <= view and U.mapFolder or nil
@@ -850,14 +881,27 @@ function M.sig(p)
 		math.floor(s.X * 4), math.floor(s.Y * 4), math.floor(s.Z * 4))
 end
 
+-- Returns distance when the part should be cloned.
+-- Returns nil + "far" when rejected only because of distance (may become valid later).
+-- Any other rejection is permanent and cached in L.rejected.
 function M.wanted(p, center)
-	if worldParts[p] or stairDone[p] or not p.Parent then return nil end
+	if worldParts[p] or stairDone[p] or L.rejected[p] then return nil end
+	if not p.Parent then return nil end
 	local d = math.max(0, (p.Position - center).Magnitude - M.maxDim(p) * 0.5)
-	if T.zoneMode and d > CFG.ZONE_RADIUS + CFG.ZONE_MARGIN then return nil end
+	if T.zoneMode and d > CFG.ZONE_RADIUS + CFG.ZONE_MARGIN then return nil, "far" end
 	local al = T.antiLag
-	if p.Transparency >= (al and 0.85 or 0.98) and (al or not p:FindFirstChildWhichIsA("Decal")) then return nil end
-	if M.isCharPart(p) or p:IsDescendantOf(workspace.CurrentCamera) then return nil end
-	if localFolder and p:IsDescendantOf(localFolder) then return nil end
+	if p.Transparency >= (al and 0.85 or 0.98) and (al or not p:FindFirstChildWhichIsA("Decal")) then
+		L.rejected[p] = true
+		return nil
+	end
+	if M.isCharPart(p) or p:IsDescendantOf(workspace.CurrentCamera) then
+		L.rejected[p] = true
+		return nil
+	end
+	if localFolder and p:IsDescendantOf(localFolder) then
+		L.rejected[p] = true
+		return nil
+	end
 	return d
 end
 
@@ -1014,7 +1058,8 @@ function M.startLoad(center)
 	end)
 end
 
--- Zone mode: walks only the spatial grid cells around the center, nearest first
+-- Zone mode: walks only grid cells around the center, nearest first.
+-- Cells that were fully processed (nothing rejected for distance) are skipped next time.
 function M.beginZoneLoad(center)
 	local jump = loadedCenter and (center - loadedCenter).Magnitude or math.huge
 	loadedCenter = center
@@ -1027,18 +1072,21 @@ function M.beginZoneLoad(center)
 	local list = {}
 	for ix = x0, x1 do
 		for iz = z0, z1 do
-			local set = L.spatial[M.cellKey(ix, iz)]
-			if set and next(set) then
-				local dx, dz = (ix + 0.5) * cs - center.X, (iz + 0.5) * cs - center.Z
-				local d2 = dx * dx + dz * dz
-				if d2 <= (rq + cs) * (rq + cs) then list[#list + 1] = {set, d2} end
+			local key = M.cellKey(ix, iz)
+			if not L.cellDone[key] then
+				local set = L.spatial[key]
+				if set and next(set) then
+					local dx, dz = (ix + 0.5) * cs - center.X, (iz + 0.5) * cs - center.Z
+					local d2 = dx * dx + dz * dz
+					if d2 <= (rq + cs) * (rq + cs) then list[#list + 1] = {set, d2, key} end
+				end
 			end
 		end
 	end
 	list[#list + 1] = {L.big, -2}
 	list[#list + 1] = {L.loose, 1e12}
 	table.sort(list, function(a, b) return a[2] > b[2] end)
-	L.zoneJob = {center = center, list = list, total = #list, arr = nil, ai = 0}
+	L.zoneJob = {center = center, list = list, total = #list, arr = nil, ai = 0, key = nil, farHit = false}
 end
 
 function M.stepZoneJob(t0, budget)
@@ -1054,21 +1102,24 @@ function M.stepZoneJob(t0, budget)
 			end
 			local arr = {}
 			for p in pairs(e[1]) do arr[#arr + 1] = p end
-			job.arr, job.ai = arr, 0
+			job.arr, job.ai, job.key, job.farHit = arr, 0, e[3], false
 		end
 		local arr = job.arr
 		local n = 0
 		while job.ai < #arr do
 			job.ai = job.ai + 1
-			M.clonePart(arr[job.ai], center)
+			if M.clonePart(arr[job.ai], center) == "far" then job.farHit = true end
 			n = n + 1
 			if n % 16 == 0 and os.clock() - t0 >= budget then return end
 		end
+		if job.key and not job.farHit then L.cellDone[job.key] = true end
 		job.arr = nil
 	end
 end
 
+-- Loading indicator only for real loads (first load, teleports, regen), not background upkeep
 function M.loadFraction()
+	if not (firstLoad or L.burst) then return nil end
 	local job = L.zoneJob
 	if job then return math.clamp(1 - #job.list / math.max(job.total, 1), 0, 1) end
 	if scanning then return 0 end
@@ -1108,7 +1159,8 @@ function M.makeStairs(run)
 end
 
 function M.clonePart(real, center)
-	if not M.wanted(real, center) then return end
+	local d, why = M.wanted(real, center)
+	if not d then return why end
 
 	local run = M.stairRun(real)
 	if run then
@@ -1125,17 +1177,28 @@ function M.clonePart(real, center)
 
 	if trim then
 		if meshy then
-			if M.visualSize(real) < CFG.AL_MESH_MIN then return end
+			if M.visualSize(real) < CFG.AL_MESH_MIN then
+				L.rejected[real] = true
+				return
+			end
 		else
-			local far = (real.Position - center).Magnitude > CFG.ZONE_RADIUS * 0.5
-			if size < (far and CFG.AL_FAR_MIN_SIZE or CFG.AL_MIN_SIZE) then return end
+			if size < CFG.AL_MIN_SIZE then
+				L.rejected[real] = true
+				return
+			end
+			if size < CFG.AL_FAR_MIN_SIZE and (real.Position - center).Magnitude > CFG.ZONE_RADIUS * 0.5 then
+				return "far"
+			end
 		end
 	end
 
 	local sig
 	if workspace.StreamingEnabled and real.Anchored then
 		sig = M.sig(real)
-		if sigSet[sig] then return end
+		if sigSet[sig] then
+			L.rejected[real] = true
+			return
+		end
 	end
 
 	local proxy = lod and meshy and not real:IsA("TrussPart") and (real.Position - center).Magnitude > lod
@@ -1164,7 +1227,10 @@ function M.clonePart(real, center)
 		if not wasArch then real.Archivable = true end
 		local ok, cl = pcall(real.Clone, real)
 		if not wasArch then real.Archivable = false end
-		if not ok or not cl then return end
+		if not ok or not cl then
+			L.rejected[real] = true
+			return
+		end
 		c = cl
 		for _, ch in ipairs(c:GetChildren()) do
 			local keep = ch:IsA("DataModelMesh") or (not al and (ch:IsA("Decal") or ch:IsA("SurfaceAppearance")))
@@ -1194,7 +1260,10 @@ function M.clonePart(real, center)
 		sigSet[sig] = true
 		sigOf[real] = sig
 	end
-	if not real.Anchored then dynamicParts[real] = c end
+	if not real.Anchored then
+		dynamicParts[real] = c
+		M.dynAdd(real)
+	end
 end
 
 function M.flushBatch(force)
@@ -1255,27 +1324,59 @@ function M.maintain(center)
 	scanIdx = i
 end
 
+-- Unanchored map parts: round-robin sync, capped per tick
+function M.syncDynamic()
+	local list = L.dynList
+	local n = #list
+	if n == 0 then return end
+	local count = math.min(n, P.dynCap)
+	local i = L.dynPtr
+	for _ = 1, count do
+		if i > n then i = 1 end
+		local real = list[i]
+		local c = worldParts[real]
+		if c and real.Parent and c.Parent and c.Parent.Parent then
+			local cf = real.CFrame
+			if c.CFrame ~= cf then c.CFrame = cf end
+		end
+		i = i + 1
+	end
+	L.dynPtr = i
+end
+
 function M.processMap(dt, center, maintTick)
-	if not scanning and #addedBuf > 0 then
-		for _, p in ipairs(addedBuf) do
-			if not pendingSet[p] then
-				table.insert(queue, p)
+	-- Newly added parts wait ADD_DELAY first, so short-lived effects/projectiles never get cloned
+	if not scanning and #addedBuf >= L.addHead then
+		local buf, head = addedBuf, L.addHead
+		local nowc = os.clock()
+		while head <= #buf do
+			local e = buf[head]
+			if nowc - e[2] < CFG.ADD_DELAY then break end
+			buf[head] = false
+			head = head + 1
+			local p = e[1]
+			if p.Parent and not pendingSet[p] and not worldParts[p] and not L.rejected[p] then
 				pendingSet[p] = true
+				queue[#queue + 1] = p
 				loadTotal = loadTotal + 1
 			end
 		end
-		addedBuf = {}
+		if head > #buf then
+			addedBuf, head = {}, 1
+		elseif head > 1024 then
+			addedBuf = table.move(buf, head, #buf, 1, {})
+			head = 1
+		end
+		L.addHead = head
 	end
 
-	local bursting = firstLoad or L.burst
+	-- Big budget only for real loads (first load / teleport / regen); tiny budget otherwise
 	local budget
-	if T.zoneMode then
-		budget = bursting and CFG.ZONE_FIRST_BUDGET or CFG.ZONE_BUDGET
+	if firstLoad or L.burst then
+		budget = T.antiLag and CFG.AL_BURST_BUDGET or CFG.BURST_BUDGET
 	else
-		budget = firstLoad and CFG.LOAD_BUDGET or CFG.IDLE_BUDGET
+		budget = math.min(T.antiLag and CFG.AL_STEADY_BUDGET or CFG.STEADY_BUDGET, dt * 0.4)
 	end
-	if T.antiLag then budget = budget * 0.8 end
-	budget = budget * math.max(perf, 0.6)
 
 	local t0 = os.clock()
 	if L.zoneJob then M.stepZoneJob(t0, budget) end
@@ -1383,12 +1484,31 @@ function M.buildTile(tx, tz, yBase)
 	return folder
 end
 
+-- Terrain bounds (cached): tiles outside them are never read
+function M.terrainExtent()
+	local now = os.clock()
+	if now - L.terrExtT > 5 then
+		L.terrExtT = now
+		L.terrExt = nil
+		local ok, ext = pcall(function() return workspace.Terrain.MaxExtents end)
+		if ok and ext then
+			local mn, mx = ext.Min, ext.Max
+			L.terrExt = {
+				min = Vector3.new(mn.X, mn.Y, mn.Z) * 4 - Vector3.one * 8,
+				max = Vector3.new(mx.X + 1, mx.Y + 1, mx.Z + 1) * 4 + Vector3.one * 8,
+			}
+		end
+	end
+	return L.terrExt
+end
+
 function M.updateTerrain(center)
 	local radius = T.zoneMode and CFG.ZONE_RADIUS + 32 or (T.antiLag and 256 or 512)
 	if T.antiLag then radius = math.min(radius, 160) end
 	local yBase = math.floor(center.Y / 32) * 32
 	if os.clock() - terrainT > 0.3 then
 		terrainT = os.clock()
+		local ext = M.terrainExtent()
 		local need = {}
 		local reach = math.ceil(radius / 64)
 		local cx, cz = math.floor(center.X / 64), math.floor(center.Z / 64)
@@ -1397,7 +1517,14 @@ function M.updateTerrain(center)
 				local d = M.flatDist(Vector3.new(tx * 64 + 32, 0, tz * 64 + 32), center)
 				local tile = terrainTiles[tx .. ":" .. tz]
 				if d <= radius and (not tile or math.abs(tile.y - yBase) > 32) then
-					need[#need + 1] = {x = tx, z = tz, d = d}
+					local inside = true
+					if ext then
+						local x0, z0 = tx * 64, tz * 64
+						inside = x0 + 64 >= ext.min.X and x0 <= ext.max.X
+							and z0 + 64 >= ext.min.Z and z0 <= ext.max.Z
+							and yBase + 64 >= ext.min.Y and yBase - 96 <= ext.max.Y
+					end
+					if inside then need[#need + 1] = {x = tx, z = tz, d = d} end
 				end
 			end
 		end
@@ -1410,8 +1537,12 @@ function M.updateTerrain(center)
 			end
 		end
 	end
+	if #terrainQueue == 0 then return end
+
+	local burst = #terrainQueue > 4
+	if not burst and os.clock() < L.terrNext then return end
 	local t0 = os.clock()
-	local tileBudget = (#terrainQueue > 4 and 0.025 or 0.005) * (T.antiLag and 0.7 or 1)
+	local tileBudget = (burst and 0.025 or 0.005) * (T.antiLag and 0.7 or 1)
 	while #terrainQueue > 0 and os.clock() - t0 < tileBudget do
 		local n = table.remove(terrainQueue)
 		local key = n.x .. ":" .. n.z
@@ -1419,6 +1550,10 @@ function M.updateTerrain(center)
 		folder.Parent = U.terrainFolder
 		if terrainTiles[key] then terrainTiles[key].folder:Destroy() end
 		terrainTiles[key] = {folder = folder, y = yBase, pos = Vector3.new(n.x * 64 + 32, 0, n.z * 64 + 32)}
+		if not burst then
+			L.terrNext = os.clock() + 0.06
+			break
+		end
 	end
 end
 
@@ -1431,11 +1566,14 @@ function M.clearWorld(alsoChars)
 	end
 	U.mapFolder:ClearAllChildren()
 	cells, batch, addedBuf = {}, {}, {}
+	L.addHead = 1
 	worldParts, dynamicParts, pendingSet, queue = {}, {}, {}, {}
 	sigSet, sigOf = {}, {}
 	stairDone, stairCache = {}, setmetatable({}, {__mode = "k"})
 	L.activeList, L.activeIdx = {}, {}
+	L.dynList, L.dynIdx, L.dynPtr = {}, {}, 1
 	L.proxyOf, L.meshSet = {}, {}
+	L.cellDone, L.rejected = {}, {}
 	L.zoneJob, L.burst = nil, true
 	scanIdx = 1
 	worldCount, loadTotal = 0, 0
@@ -1515,7 +1653,7 @@ function M.buildCharClone(model)
 	end
 	local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or rp[1]
 	return {clone = clone, pairs = list, bones = bones, root = root, smooth = root and root.CFrame,
-		model = model, isPlayer = Players:GetPlayerFromCharacter(model) ~= nil, acc = 0}
+		model = model, isPlayer = Players:GetPlayerFromCharacter(model) ~= nil, acc = 0, built = os.clock()}
 end
 
 -- Runs only on view ticks. Far characters are posed less often (distance LOD).
@@ -1562,12 +1700,17 @@ function M.refreshChars(center)
 		if sel.kind == "player" then selModel = sel.player and sel.player.Character
 		else selModel = sel.model end
 	end
-	local filter = {workspace.CurrentCamera}
-	if localFolder then filter[#filter + 1] = localFolder end
+
+	if L.filterDirty then
+		L.filterDirty = false
+		local filter = {workspace.CurrentCamera}
+		if localFolder then filter[#filter + 1] = localFolder end
+		for model in pairs(humModels) do filter[#filter + 1] = model end
+		rayParams.FilterDescendantsInstances = filter
+	end
 
 	local cands, npcs = {}, {}
 	for model in pairs(humModels) do
-		filter[#filter + 1] = model
 		local root = model.Parent and (model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
 			or model:FindFirstChildWhichIsA("BasePart", true))
 		if root then
@@ -1590,6 +1733,7 @@ function M.refreshChars(center)
 		local data = charClones[model]
 		local dirty = charDirty[model]
 		local needs = not data or (dirty ~= nil and now - dirty > 0.1)
+		if needs and data and now - data.built < CFG.REBUILD_COOLDOWN then needs = false end
 		if needs and data then
 			local i, same = 0, true
 			for _, d in ipairs(model:GetDescendants()) do
@@ -1630,7 +1774,6 @@ function M.refreshChars(center)
 			charClones[model] = nil
 		end
 	end
-	rayParams.FilterDescendantsInstances = filter
 end
 
 local lightArr, lightIdx, lightAcc, lightTint = {}, 1, Vector3.zero, Vector3.zero
@@ -1777,6 +1920,7 @@ function M.getLocalFolder()
 	if not localFolder or not localFolder.Parent then
 		localFolder = make("Folder", {Name = "FNAF_LocalFX"}, workspace)
 		wl, wbs = {}, {}
+		L.filterDirty = true
 	end
 	return localFolder
 end
@@ -1790,6 +1934,7 @@ function M.destroyWorldFX()
 	if localFolder then localFolder:Destroy() end
 	localFolder = nil
 	wl, wbs = {}, {}
+	L.filterDirty = true
 end
 
 function M.updateWorldLaser(res, myHrp, now)
@@ -2322,7 +2467,7 @@ function M.step(dt)
 
 		if not T.noMap then
 			if T.zoneMode then
-				local moveThresh = math.clamp(CFG.ZONE_RADIUS * 0.3, 6, CFG.ZONE_MOVE)
+				local moveThresh = math.clamp(CFG.ZONE_MARGIN * 0.35, 8, CFG.ZONE_MOVE)
 				if not loadedCenter or (center - loadedCenter).Magnitude > moveThresh then
 					M.beginZoneLoad(center)
 				end
@@ -2347,11 +2492,9 @@ function M.step(dt)
 
 	if viewTick then
 		M.poseChars(vdt, res and res.model)
-		if tDyn > (T.antiLag and 0.15 or 0.05) * (perf < 0.8 and 1.6 or 1) then
+		if tDyn > (T.antiLag and 0.15 or 0.05) then
 			tDyn = 0
-			for real, c in pairs(dynamicParts) do
-				if real.Parent and c.Parent and c.Parent.Parent and c.CFrame ~= real.CFrame then c.CFrame = real.CFrame end
-			end
+			M.syncDynamic()
 		end
 		M.updateCamera(vdt, now, res)
 		M.updateWinLaser(res, myHrp, now)
@@ -2405,6 +2548,7 @@ function M.step(dt)
 			if T.zoneMode then tags[#tags + 1] = "ZONE " .. CFG.ZONE_RADIUS end
 			if T.antiLag then tags[#tags + 1] = "ANTI LAG" end
 			tags[#tags + 1] = math.floor(M.viewHz() + 0.5) .. "fps"
+			tags[#tags + 1] = string.format("%.1fk parts", worldCount / 1000)
 			U.hudLoad.Text = table.concat(tags, " \u{00B7} ")
 		end
 	end
