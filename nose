@@ -17,8 +17,8 @@ local CFG = {
 	DETAIL_DIST = math.huge, VIEW_DIST = math.huge,
 	AL_DETAIL_DIST = 300, AL_VIEW_DIST = 2000,
 	MAX_PARTS = 400000,
-	CACHE_CAP = 40000, AL_CACHE_CAP = 15000,
-	BURST_BUDGET = 0.04, AL_BURST_BUDGET = 0.025,
+	CACHE_CAP = 40000, AL_CACHE_CAP = 9000, AL_MAX_PARTS = 14000,
+	BURST_BUDGET = 0.008, AL_BURST_BUDGET = 0.004, LOAD_SHARE = 0.5,
 	STEADY_BUDGET = 0.003, AL_STEADY_BUDGET = 0.0015,
 	SCAN_BUDGET = 0.006,
 	ADD_DELAY = 0.5, REBUILD_COOLDOWN = 1.5,
@@ -30,7 +30,7 @@ local CFG = {
 	MESH_LOD_DIST = 80, AL_MESH_LOD_DIST = 45,
 	STAIR_MIN = 4,
 	AL_HEAVY_FPS = 15,
-	VIEW_HZ_STEPS = {60, 30, 20, 12}, VIEW_HZ_DEFAULT = 2, AL_VIEW_HZ = 20,
+	VIEW_HZ_STEPS = {0, 60, 30, 20, 12}, VIEW_HZ_DEFAULT = 1, AL_VIEW_HZ = 20,
 	STREAM_INTERVAL = 2.5, STREAM_TIMEOUT = 5, STREAM_MIN_DIST = 120,
 	CAM_HEIGHT = 1.6, DEFAULT_PITCH = 0.12, SNAP_DIST = 350,
 	DEFAULT_DIST = 11, MIN_DIST = 4, MAX_DIST = 45, FOV = 62,
@@ -442,7 +442,7 @@ U.resetBtn = M.panelButton("RESET", 3)
 U.colorBtn = M.panelButton("COLOR", 4)
 U.regenBtn = M.panelButton("REGEN", 5)
 U.zoneBtn = M.panelButton("ZONE " .. CFG.ZONE_RADIUS, 6)
-U.fpsBtn = M.panelButton("VIEW 30", 1, 2)
+U.fpsBtn = M.panelButton("VIEW MAX", 1, 2)
 
 U.colorBtn.TextColor3 = M.accent()
 U.zoneBtn.TextColor3 = GREEN
@@ -456,16 +456,18 @@ M.updateZoneLabels()
 
 function M.viewHz()
 	local hz = CFG.VIEW_HZ_STEPS[L.viewHzIdx]
+	if hz <= 0 then hz = 1000 end
 	if T.antiLag then hz = math.min(hz, CFG.AL_VIEW_HZ) end
-	if perf < 0.5 then hz = math.max(10, hz * 0.6)
-	elseif perf < 0.75 then hz = math.max(10, hz * 0.8) end
+	if perf < 0.5 then hz = math.max(10, math.min(hz, 60) * 0.6)
+	elseif perf < 0.75 then hz = math.max(10, math.min(hz, 60) * 0.8) end
 	return hz
 end
 
 function M.updateViewBtn()
 	local base = CFG.VIEW_HZ_STEPS[L.viewHzIdx]
-	local eff = T.antiLag and math.min(base, CFG.AL_VIEW_HZ) or base
-	U.fpsBtn.Text = "VIEW " .. eff .. (eff ~= base and "*" or "")
+	local eff = base
+	if T.antiLag then eff = base <= 0 and CFG.AL_VIEW_HZ or math.min(base, CFG.AL_VIEW_HZ) end
+	U.fpsBtn.Text = "VIEW " .. (eff <= 0 and "MAX" or eff) .. (eff ~= base and "*" or "")
 end
 M.updateViewBtn()
 
@@ -492,6 +494,7 @@ local renderCenter = nil
 local worldParts, dynamicParts, pendingSet, queue = {}, {}, {}, {}
 local sigSet, sigOf = {}, {}
 local cells, batch, addedBuf = {}, {}, {}
+local batchHead = 1
 local worldCount, loadTotal, worldGen, batchT = 0, 0, 0, 0
 local loadedCenter, scanning, firstLoad = nil, false, true
 local terrainTiles, terrainQueue, terrainT = {}, {}, 0
@@ -855,8 +858,13 @@ function M.showCell(cell, center)
 		view = CFG.ZONE_RADIUS + 60
 		detail = T.antiLag and math.max(40, CFG.ZONE_RADIUS * 0.55) or math.min(view, CFG.ZONE_RADIUS * 0.9 + 20)
 	end
-	local small = d <= detail and U.mapFolder or nil
-	local big = d <= view and U.mapFolder or nil
+	-- Hysteresis: once shown, a folder stays until it is clearly out of range (avoids flicker/re-render at the edge)
+	local function vis(folder, lim)
+		if folder.Parent then return d <= lim + 40 and U.mapFolder or nil end
+		return d <= lim and U.mapFolder or nil
+	end
+	local small = vis(cell.small, detail)
+	local big = vis(cell.big, view)
 	if cell.small.Parent ~= small then cell.small.Parent = small end
 	if cell.big.Parent ~= big then cell.big.Parent = big end
 end
@@ -1063,7 +1071,7 @@ end
 function M.beginZoneLoad(center)
 	local jump = loadedCenter and (center - loadedCenter).Magnitude or math.huge
 	loadedCenter = center
-	if jump > CFG.ZONE_RADIUS * 0.8 then L.burst = true end
+	if jump > math.max(CFG.ZONE_RADIUS * 0.8, 150) then L.burst = true end
 
 	local cs = CFG.INDEX_CELL
 	local rq = CFG.ZONE_RADIUS + CFG.ZONE_MARGIN + CFG.BIG_INDEX * 0.5 + cs
@@ -1175,6 +1183,16 @@ function M.clonePart(real, center)
 	local lod = M.meshLodDist()
 	local meshy = (trim or lod) and M.isMeshy(real) or false
 
+	-- Anti lag extra trimming: loose parts, hard part cap, tiny far parts
+	if al then
+		if not real.Anchored then
+			L.rejected[real] = true
+			return
+		end
+		if worldCount >= CFG.AL_MAX_PARTS then return "far" end
+		if not meshy and size < d * 0.04 then return "far" end
+	end
+
 	if trim then
 		if meshy then
 			if M.visualSize(real) < CFG.AL_MESH_MIN then
@@ -1242,7 +1260,10 @@ function M.clonePart(real, center)
 				if al then c.RenderFidelity = Enum.RenderFidelity.Performance end
 			end)
 		end
-		if al and c.Material ~= Enum.Material.Neon then c.Material = Enum.Material.SmoothPlastic end
+		if al then
+			c.Reflectance = 0
+			if c.Material ~= Enum.Material.Neon then c.Material = Enum.Material.SmoothPlastic end
+		end
 		if lod and meshy then L.meshSet[real] = true end
 	end
 	c.Anchored = true
@@ -1266,15 +1287,26 @@ function M.clonePart(real, center)
 	end
 end
 
+-- Incremental: parents only a few parts per call so there are no frame spikes
 function M.flushBatch(force)
-	local interval = CFG.BATCH_TIME
-	if T.zoneMode then interval = (firstLoad or L.burst) and 0.03 or 0.08 end
-	if #batch == 0 or (not force and os.clock() - batchT < interval) then return end
-	for _, b in ipairs(batch) do
-		if not b[1] or worldParts[b[1]] == b[2] then b[2].Parent = b[3] end
+	local n = #batch
+	if n == 0 then return end
+	local budget = force and math.min(0.004, avgDt * 0.6) or math.min(0.002, avgDt * 0.3)
+	budget = math.max(budget, 0.0005)
+	local t0 = os.clock()
+	local i = batchHead
+	while i <= n do
+		local b = batch[i]
+		batch[i] = false
+		if b and (not b[1] or worldParts[b[1]] == b[2]) then b[2].Parent = b[3] end
+		i = i + 1
+		if i % 8 == 0 and os.clock() - t0 > budget then break end
 	end
-	batch = {}
-	batchT = os.clock()
+	if i > n then
+		batch, batchHead = {}, 1
+	else
+		batchHead = i
+	end
 end
 
 -- Slice of upkeep over the parts that are actually cloned (not the whole map)
@@ -1283,7 +1315,7 @@ function M.maintain(center)
 	if #list == 0 then scanIdx = 1 return end
 	local lod = M.meshLodDist()
 	local over = T.zoneMode and worldCount > P.cap
-	local zlimit = CFG.ZONE_RADIUS + CFG.ZONE_MARGIN + 60
+	local zlimit = CFG.ZONE_RADIUS + CFG.ZONE_MARGIN + 200
 	local slice = math.max(60, math.floor(P.slice * perf))
 	local i, processed, swaps = scanIdx, 0, 0
 	if i > #list then i = 1 end
@@ -1370,13 +1402,14 @@ function M.processMap(dt, center, maintTick)
 		L.addHead = head
 	end
 
-	-- Big budget only for real loads (first load / teleport / regen); tiny budget otherwise
-	local budget
+	-- Load budget is a fraction of the current frame time, so fps stay high while loading
+	local cap
 	if firstLoad or L.burst then
-		budget = T.antiLag and CFG.AL_BURST_BUDGET or CFG.BURST_BUDGET
+		cap = T.antiLag and CFG.AL_BURST_BUDGET or CFG.BURST_BUDGET
 	else
-		budget = math.min(T.antiLag and CFG.AL_STEADY_BUDGET or CFG.STEADY_BUDGET, dt * 0.4)
+		cap = T.antiLag and CFG.AL_STEADY_BUDGET or CFG.STEADY_BUDGET
 	end
+	local budget = math.min(cap, math.max(0.001, avgDt * CFG.LOAD_SHARE))
 
 	local t0 = os.clock()
 	if L.zoneJob then M.stepZoneJob(t0, budget) end
@@ -1542,7 +1575,7 @@ function M.updateTerrain(center)
 	local burst = #terrainQueue > 4
 	if not burst and os.clock() < L.terrNext then return end
 	local t0 = os.clock()
-	local tileBudget = (burst and 0.025 or 0.005) * (T.antiLag and 0.7 or 1)
+	local tileBudget = (burst and math.max(0.001, math.min(0.004, avgDt * 0.5)) or 0.002) * (T.antiLag and 0.7 or 1)
 	while #terrainQueue > 0 and os.clock() - t0 < tileBudget do
 		local n = table.remove(terrainQueue)
 		local key = n.x .. ":" .. n.z
@@ -1566,6 +1599,7 @@ function M.clearWorld(alsoChars)
 	end
 	U.mapFolder:ClearAllChildren()
 	cells, batch, addedBuf = {}, {}, {}
+	batchHead = 1
 	L.addHead = 1
 	worldParts, dynamicParts, pendingSet, queue = {}, {}, {}, {}
 	sigSet, sigOf = {}, {}
@@ -1663,7 +1697,7 @@ function M.poseChars(dt, selModel)
 		local root = data.root
 		if root and root.Parent then
 			data.acc = data.acc + dt
-			local interval = 0
+			local interval = (data.model == selModel or data.model == player.Character) and 0 or 0.016
 			if data.model ~= selModel then
 				local d = (data.smooth.Position - camPos).Magnitude
 				if d > P.charFar then interval = 0.2 elseif d > P.charMid then interval = 0.07 end
@@ -2468,7 +2502,9 @@ function M.step(dt)
 		if not T.noMap then
 			if T.zoneMode then
 				local moveThresh = math.clamp(CFG.ZONE_MARGIN * 0.35, 8, CFG.ZONE_MOVE)
-				if not loadedCenter or (center - loadedCenter).Magnitude > moveThresh then
+				-- Do not restart a job in progress for small moves; only for big jumps or once it finished
+				local jump = loadedCenter and (center - loadedCenter).Magnitude or math.huge
+				if jump > math.max(CFG.ZONE_RADIUS, 150) or (not L.zoneJob and jump > moveThresh) then
 					M.beginZoneLoad(center)
 				end
 			elseif not loadedCenter then
@@ -2547,7 +2583,8 @@ function M.step(dt)
 			local tags = {}
 			if T.zoneMode then tags[#tags + 1] = "ZONE " .. CFG.ZONE_RADIUS end
 			if T.antiLag then tags[#tags + 1] = "ANTI LAG" end
-			tags[#tags + 1] = math.floor(M.viewHz() + 0.5) .. "fps"
+			local vh = M.viewHz()
+			tags[#tags + 1] = vh >= 500 and "MAX" or (math.floor(vh + 0.5) .. "fps")
 			tags[#tags + 1] = string.format("%.1fk parts", worldCount / 1000)
 			U.hudLoad.Text = table.concat(tags, " \u{00B7} ")
 		end
