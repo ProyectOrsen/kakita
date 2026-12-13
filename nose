@@ -27,7 +27,8 @@ local CFG = {
 	ZONE_RADIUS = 125, ZONE_MOVE = 35, ZONE_MARGIN = 100,
 	MAX_NPCS = 40, NPC_RANGE = 600, AL_MAX_NPCS = 12, AL_NPC_RANGE = 250,
 	AL_MIN_SIZE = 2, AL_FAR_MIN_SIZE = 5, AL_MESH_MIN = 5,
-	MESH_LOD_DIST = 80, AL_MESH_LOD_DIST = 45,
+	MESH_LOD_DIST = 80, AL_MESH_LOD_DIST = 45, MESH_KEEP_SIZE = 14,
+	CULL_IN = 68, CULL_OUT = 78,
 	STAIR_MIN = 4,
 	AL_HEAVY_FPS = 15,
 	VIEW_HZ_STEPS = {0, 60, 30, 20, 12}, VIEW_HZ_DEFAULT = 1, AL_VIEW_HZ = 20,
@@ -88,7 +89,7 @@ local T = {
 	crt = true, autoSkip = false, selfView = false, names = true, npcs = false, boxNpc = false,
 	farMap = true, streamFar = true, fullBright = false, switchFx = true, antiLag = false,
 	zoneMode = true, lights = true, listen = false, noMap = false, terrain = true,
-	meshLod = false, hideSmall = false,
+	meshLod = false, hideSmall = false, hpBar = true, cull = true,
 }
 
 local perf, avgDt = 1, 1 / 60
@@ -200,7 +201,13 @@ function M.newWinBox()
 	local tag = make("TextLabel", {Size = UDim2.new(1, 100, 0, 12), Position = UDim2.new(0, -50, 0, -14),
 		BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 9, TextStrokeTransparency = 0.5,
 		Text = "", ZIndex = 6}, frame)
-	local b = {frame = frame, stroke = st, tag = tag}
+	local bar = make("Frame", {Size = UDim2.new(0, 2, 1, 0), Position = UDim2.new(0, -4, 0, 0),
+		BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.55, BorderSizePixel = 0,
+		Visible = false, ZIndex = 6}, frame)
+	local fill = make("Frame", {AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1),
+		Size = UDim2.fromScale(1, 1), BackgroundColor3 = GREEN, BackgroundTransparency = 0.2,
+		BorderSizePixel = 0, ZIndex = 7}, bar)
+	local b = {frame = frame, stroke = st, tag = tag, bar = bar, fill = fill}
 	boxPool[#boxPool + 1] = b
 	return b
 end
@@ -419,6 +426,7 @@ for _, t in ipairs({
 	{"GAME LIGHTS", "lights"}, {"AUDIO", "listen"},
 	{"NO MAP", "noMap"}, {"TERRAIN", "terrain"},
 	{"MESH LOD", "meshLod"}, {"HIDE SMALL", "hideSmall"},
+	{"HEALTH BAR", "hpBar"}, {"CULL BEHIND", "cull"},
 }) do
 	if t[1] == "__ZONE_SLIDER" then
 		M.makeZoneSlider()
@@ -850,6 +858,25 @@ function M.flatDist(a, b)
 	return math.sqrt(x * x + z * z)
 end
 
+-- Anti lag: only render what the camera is looking at (flat angle test, with hysteresis)
+function M.camCull(pos, radius, was)
+	if not (T.antiLag and T.cull) or T.top then return true end
+	local cf = U.vpCamera.CFrame
+	local look = cf.LookVector
+	if math.abs(look.Y) > 0.8 then return true end
+	local cp = cf.Position
+	local vx, vz = pos.X - cp.X, pos.Z - cp.Z
+	local dist = math.sqrt(vx * vx + vz * vz)
+	if dist <= radius + 45 then return true end
+	local lx, lz = look.X, look.Z
+	local ll = math.sqrt(lx * lx + lz * lz)
+	if ll < 1e-3 then return true end
+	local cosA = (vx * lx + vz * lz) / (dist * ll)
+	local ang = math.acos(math.clamp(cosA, -1, 1))
+	local half = math.asin(math.min(1, radius / dist))
+	return ang - half <= math.rad(was and CFG.CULL_OUT or CFG.CULL_IN)
+end
+
 function M.showCell(cell, center)
 	local d = math.max(0, M.flatDist(cell.pos, center) - CFG.CELL * 0.7)
 	local detail, view = P.detail, P.view
@@ -865,6 +892,9 @@ function M.showCell(cell, center)
 	end
 	local small = vis(cell.small, detail)
 	local big = vis(cell.big, view)
+	if (small or big) and not M.camCull(cell.pos, CFG.CELL * 0.75, cell.small.Parent ~= nil or cell.big.Parent ~= nil) then
+		small, big = nil, nil
+	end
 	if cell.small.Parent ~= small then cell.small.Parent = small end
 	if cell.big.Parent ~= big then cell.big.Parent = big end
 end
@@ -980,6 +1010,7 @@ function M.detectRun(g)
 	local length = (n - 1) * hlen + extent(h)
 	local width = extent(perp)
 	local height = (g[n].Position.Y - p1.Y) + extent(Vector3.yAxis)
+	if height > 80 or length > 120 or width > 60 then return nil end
 	local z = h * wedgeDir
 	local x = Vector3.yAxis:Cross(z)
 	return {
@@ -1219,28 +1250,15 @@ function M.clonePart(real, center)
 		end
 	end
 
-	local proxy = lod and meshy and not real:IsA("TrussPart") and (real.Position - center).Magnitude > lod
+	-- Far small meshes are skipped (never replaced by boxes); big meshes always keep their real shape
+	local smallMesh = false
+	if lod and meshy then
+		smallMesh = M.visualSize(real) < CFG.MESH_KEEP_SIZE
+		if smallMesh and d > lod then return "far" end
+	end
 
 	local c
-	if proxy then
-		c = Instance.new("Part")
-		c.Size = real.Size
-		c.CFrame = real.CFrame
-		c.Color = real.Color
-		c.Material = Enum.Material.SmoothPlastic
-		c.Transparency = real.Transparency
-		simple[c] = true
-		L.proxyOf[real] = true
-	elseif real:IsA("TrussPart") then
-		local s = real.Size
-		c = Instance.new("Part")
-		c.Size = Vector3.new(s.X * 0.6, s.Y, s.Z * 0.6)
-		c.CFrame = real.CFrame
-		c.Color = real.Color
-		c.Material = Enum.Material.SmoothPlastic
-		c.Transparency = math.max(real.Transparency, 0.5)
-		simple[c] = true
-	else
+	do
 		local wasArch = real.Archivable
 		if not wasArch then real.Archivable = true end
 		local ok, cl = pcall(real.Clone, real)
@@ -1257,14 +1275,14 @@ function M.clonePart(real, center)
 		if c:IsA("TriangleMeshPart") then
 			pcall(function()
 				c.CollisionFidelity = Enum.CollisionFidelity.Box
-				if al then c.RenderFidelity = Enum.RenderFidelity.Performance end
+				if al or (lod and d > lod) then c.RenderFidelity = Enum.RenderFidelity.Performance end
 			end)
 		end
 		if al then
 			c.Reflectance = 0
 			if c.Material ~= Enum.Material.Neon then c.Material = Enum.Material.SmoothPlastic end
 		end
-		if lod and meshy then L.meshSet[real] = true end
+		if smallMesh then L.meshSet[real] = true end
 	end
 	c.Anchored = true
 	c.CanCollide = false
@@ -1332,15 +1350,10 @@ function M.maintain(center)
 			if over and dist > zlimit then
 				M.removeWorldPart(real)
 				removed = true
-			elseif swaps < 6 and ((L.proxyOf[real] and (not lod or dist < lod * 0.7))
-				or (lod and L.meshSet[real] and dist > lod * 1.6)) then
+			elseif swaps < 6 and lod and L.meshSet[real] and dist > lod * 1.6 then
 				swaps = swaps + 1
 				M.removeWorldPart(real)
 				removed = true
-				if real.Parent and not pendingSet[real] then
-					pendingSet[real] = true
-					queue[#queue + 1] = real
-				end
 			elseif real.Parent then
 				if real.Anchored and c.CFrame ~= real.CFrame then c.CFrame = real.CFrame end
 				if not simple[c] then
@@ -1590,6 +1603,13 @@ function M.updateTerrain(center)
 	end
 end
 
+function M.cullTerrain()
+	for _, tile in pairs(terrainTiles) do
+		local want = M.camCull(tile.pos, 46, tile.folder.Parent ~= nil) and U.terrainFolder or nil
+		if tile.folder.Parent ~= want then tile.folder.Parent = want end
+	end
+end
+
 function M.clearWorld(alsoChars)
 	worldGen = worldGen + 1
 	for _, c in pairs(worldParts) do c:Destroy() end
@@ -1703,13 +1723,16 @@ function M.poseChars(dt, selModel)
 				if d > P.charFar then interval = 0.2 elseif d > P.charMid then interval = 0.07 end
 			end
 			if data.acc >= interval then
-				local a = damp(30, math.min(data.acc, 0.1))
+				local a = damp(16, math.min(data.acc, 0.1))
 				data.acc = 0
 				local real = root.CFrame
+				local vel = root.AssemblyLinearVelocity
+				if vel.Magnitude > 80 then vel = vel.Unit * 80 end
+				local goal = real + vel * 0.05
 				if (real.Position - data.smooth.Position).Magnitude > 12 then
 					data.smooth = real
 				else
-					data.smooth = data.smooth:Lerp(real, a)
+					data.smooth = data.smooth:Lerp(goal, a)
 				end
 				local shift = data.smooth * real:Inverse()
 				for _, pr in ipairs(data.pairs) do
@@ -1899,7 +1922,7 @@ function M.getBBox(model, hrp, now)
 	local a = damp(8, step)
 	c.y = c.y + (c.goalY - c.y) * a
 	c.size = c.size:Lerp(c.goalSize, a)
-	return M.smoothCF(model, hrp) * CFrame.new(0, c.y, 0), c.size
+	return M.smoothCF(model, hrp) * CFrame.new(0, c.y, 0), c.size, c.y
 end
 
 function M.collectTargets(center, now)
@@ -1910,8 +1933,9 @@ function M.collectTargets(center, now)
 		if hrp and hum.Health > 0 then
 			local p = Players:GetPlayerFromCharacter(model)
 			local tg = {model = model, hrp = hrp, isMe = model == player.Character, isNpc = p == nil,
-				name = p and M.playerName(p) or model.Name}
-			if (T.boxWin or T.boxWorld) and (p or T.boxNpc) then tg.bcf, tg.bsz = M.getBBox(model, hrp, now) end
+				name = p and M.playerName(p) or model.Name,
+				hp = hum.MaxHealth > 0 and math.clamp(hum.Health / hum.MaxHealth, 0, 1) or 1}
+			if (T.boxWin or T.boxWorld) and (p or T.boxNpc) then tg.bcf, tg.bsz, tg.by = M.getBBox(model, hrp, now) end
 			list[#list + 1] = tg
 		end
 	end
@@ -2013,7 +2037,7 @@ function M.updateWorldBoxes(targets)
 			end
 			box.Adornee = tg.hrp
 			box.Size = Vector3.new(math.clamp(tg.bsz.X, 1.2, 2.6), math.clamp(tg.bsz.Y, 2, 7), math.clamp(tg.bsz.Z, 1.2, 2.6))
-			box.CFrame = tg.hrp.CFrame:ToObjectSpace(tg.bcf)
+			box.CFrame = CFrame.new(0, tg.by or 0, 0)
 			box.Color3 = M.accent()
 		end
 	end
@@ -2098,6 +2122,12 @@ function M.updateWinBoxes(targets, res, myHrp, now)
 					b.stroke.Transparency = selected and (0.1 + 0.2 * (0.5 + 0.5 * math.sin(now * 5))) or 0.5
 					b.tag.TextColor3 = col
 					b.tag.Visible = T.names
+					b.bar.Visible = T.hpBar
+					if T.hpBar then
+						local hp = tg.hp or 1
+						b.fill.Size = UDim2.fromScale(1, hp)
+						b.fill.BackgroundColor3 = Color3.fromRGB(235, 55, 55):Lerp(GREEN, hp)
+					end
 					if tg.isMe then
 						b.tag.Text = youText
 					else
@@ -2477,9 +2507,7 @@ function M.step(dt)
 
 		L.res, L.my = res, myHrp
 		L.center = (res and res.state == "alive" and res.hrp.Position) or focus or lastGoal or (myHrp and myHrp.Position)
-		L.targets = M.collectTargets(L.center, now)
 		M.updateWorldLaser(res, myHrp, now)
-		M.updateWorldBoxes(L.targets)
 		M.updateListener(res)
 	end
 
@@ -2510,9 +2538,10 @@ function M.step(dt)
 			elseif not loadedCenter then
 				M.startLoad(center)
 			end
-			if heavy and tCells > 0.3 then
+			if heavy and tCells > (T.antiLag and 0.1 or 0.3) then
 				tCells = 0
 				for _, cell in pairs(cells) do M.showCell(cell, center) end
+				M.cullTerrain()
 			end
 			local maintTick = L.maintT > P.maint
 			if maintTick then L.maintT = 0 end
@@ -2528,6 +2557,9 @@ function M.step(dt)
 
 	if viewTick then
 		M.poseChars(vdt, res and res.model)
+		-- Targets/boxes are computed AFTER posing, so boxes use the same smoothed pose as the camera and characters
+		L.targets = M.collectTargets(center, now)
+		M.updateWorldBoxes(L.targets)
 		if tDyn > (T.antiLag and 0.15 or 0.05) then
 			tDyn = 0
 			M.syncDynamic()
